@@ -1,612 +1,252 @@
-#!/usr/bin/env python3
-"""
-02_models.py  --  Field Shift / Rotation Advisor
------------------------------------------------------------
-Reads farm.db (made by 01_build_database.py) and produces:
-
-  1. AHP weights from pairwise comparisons (+ consistency ratio)
-  2. Random Forest that learns, from satellite history, how each crop (and the
-     crop before it) behaves in a given cell: vigor (NDVI), water deficit,
-     bare-soil months.  Validated against a simple baseline (honest check).
-  3. Rotation scenario scoring per cell  (existing + 3 alternatives)
-  4. irrigation_advice(): weather-forecast based "irrigate / wait" rule
-  5. web/cell_scenarios.json  -> consumed directly by the front end
-
-Usage:
-    python 02_models.py --db farm.db --out web
-"""
-import argparse, json, os
-import numpy as np
-import pandas as pd
-import sqlite3
-from sklearn.ensemble import RandomForestRegressor
-from sklearn.linear_model import Ridge
-from sklearn.metrics import r2_score, mean_absolute_error
-from sklearn.model_selection import GroupKFold
-import requests
-import joblib
-
-
-# ---------------------------------------------------------------- 1. AHP ----
-RI = {1: 0, 2: 0, 3: .58, 4: .90, 5: 1.12, 6: 1.24, 7: 1.32, 8: 1.41, 9: 1.45}
-CRITERIA = ["water", "income", "soil", "erosion", "resilience"]
-
-
-def ahp(matrix):
-    """Saaty AHP: principal eigenvector -> weights, plus consistency ratio.
-    matrix[i][j] = how many times criterion i is more important than j (1-9)."""
-    A = np.array(matrix, float)
-    n = len(A)
-    vals, vecs = np.linalg.eig(A)
-    k = np.argmax(vals.real)
-    w = np.abs(vecs[:, k].real); w /= w.sum()
-    ci = (vals[k].real - n) / (n - 1)
-    cr = ci / RI[n] if RI[n] else 0.0
-    return w, cr          # cr < 0.10  => judgements are acceptably consistent
-
-
-def matrix_from_sliders(priorities):
-    """Farmer-friendly input: 1-9 importance score per criterion.
-    Builds the pairwise matrix A[i][j] = p_i / p_j  (always consistent), so a
-    farmer never has to fill a 5x5 matrix. Experts can still pass a full matrix."""
-    p = np.array([priorities[c] for c in CRITERIA], float)
-    return p[:, None] / p[None, :]
-
-
-PROFILES = {   # example presets (replace with real survey / expert values)
-    "water_saver":  dict(water=9, income=4, soil=5, erosion=3, resilience=6),
-    "profit_first": dict(water=3, income=9, soil=3, erosion=2, resilience=4),
-    "soil_builder": dict(water=5, income=3, soil=9, erosion=7, resilience=5),
-}
-
-# ------------------------------------------------------ 2. Random Forest ----
-CROPS = {24: "Winter wheat", 4: "Sorghum", 1: "Corn", 5: "Soybeans",
-         36: "Alfalfa", 61: "Fallow"}
-TARGETS = ["ndvi_gs_max", "et_gs", "bare_months"]   # et_gs = crop water use (mm)
-CLIM = ["precip_gs", "t2m_gs", "sm_root_gs"]
-STATIC = ["clay_surf", "soil_carbon_surf", "slope_deg"]
-
-
-def design(df):
-    X = df[CLIM + STATIC].copy()
-    for code in CROPS:
-        X[f"crop_{code}"] = (df.cdl_code == code).astype(int)
-        X[f"prev1_{code}"] = (df.crop_prev1 == code).astype(int)
-        X[f"prev2_{code}"] = (df.crop_prev2 == code).astype(int)
-    return X
-
-
-def train(feat):
-    d = feat[feat.cdl_code.isin(CROPS)].dropna(subset=CLIM + STATIC + TARGETS).copy()
-    X, Y = design(d), d[TARGETS]
-    # spatial block groups (~10 km) -> no neighbouring-cell leakage in CV
-    blocks = (d.lat.round(1).astype(str) + "_" + d.lon.round(1).astype(str))
-    rf_cv, base_cv = {t: [] for t in TARGETS}, {t: [] for t in TARGETS}
-    for tr, te in GroupKFold(5).split(X, Y, blocks):
-        rf = RandomForestRegressor(150, min_samples_leaf=5, n_jobs=-1, random_state=0)
-        rf.fit(X.iloc[tr], Y.iloc[tr])
-        P = rf.predict(X.iloc[te])
-        # baseline = mean per crop (what a rule-based tool would use)
-        key = d.cdl_code.iloc[tr]
-        means = Y.iloc[tr].groupby(key.values).mean()
-        B = means.reindex(d.cdl_code.iloc[te]).values
-        for i, t in enumerate(TARGETS):
-            rf_cv[t].append(r2_score(Y.iloc[te][t], P[:, i]))
-            base_cv[t].append(r2_score(Y.iloc[te][t], B[:, i]))
-    report = {t: dict(RF_r2=float(np.mean(rf_cv[t])), baseline_r2=float(np.mean(base_cv[t])))
-              for t in TARGETS}
-    model = RandomForestRegressor(300, min_samples_leaf=5, n_jobs=-1, random_state=0).fit(X, Y)
-    return model, X.columns, d, report
-
-
-def predict_with_uncertainty(model, X):
-    """Mean + std across trees  ->  uncertainty for every prediction."""
-    allp = np.stack([t.predict(X.values) for t in model.estimators_])   # trees x n x targets
-    return allp.mean(0), allp.std(0)
-
-
-# -------------------------------------------------- 3. scenario scoring ----
-SCENARIOS = {
-    "A_current":    ("Current: wheat-sorghum-fallow",        [24, 4, 61]),
-    "B_no_fallow":  ("Wheat-sorghum (no bare fallow)",       [24, 4]),
-    "C_legume":     ("Wheat-sorghum-soybeans (N-fixing)",    [24, 4, 5]),
-    "D_alfalfa":    ("Alfalfa 3 yr then wheat (deep roots)", [36, 36, 36, 24]),
-}
-# EXPERT PRIORS (0-1) -- literature-based, MUST be validated by local agronomists
-SOIL_PRIOR = {24: .5, 4: .6, 1: .6, 5: .6, 36: 1.0, 61: .0}   # OM / N contribution
-YIELD_BU_AC = {24: 40, 4: 80, 1: 150, 5: 55, 36: 4.5}          # replaced by QuickStats below
-ASSUMED_PRICE = {36: 190.0}                                     # $/ton alfalfa (assumption)
-
-
-def economics(con):
-    """Gross revenue $/acre per crop from real QuickStats yields & official USDA/futures prices."""
-    # 1. جلب المردود السنوي الصافي (بدون خلط المسقي مع البعلي)
-    y = pd.read_sql("""
-        SELECT * FROM yields 
-        WHERE [Data Item] IN (
-            'CORN, GRAIN - YIELD, MEASURED IN BU / ACRE',
-            'WHEAT, WINTER - YIELD, MEASURED IN BU / ACRE',
-            'SORGHUM, GRAIN - YIELD, MEASURED IN BU / ACRE',
-            'SOYBEANS - YIELD, MEASURED IN BU / ACRE'
-        )
-    """, con)
-    yl = y.sort_values("Year").groupby("Commodity").Value.apply(lambda s: s.tail(5).mean())
-
-    # 2. جلب الأسعار الرسمية من USDA (2020-2024) للسورغو ($/bu) والفصة ($/ton)
-    pr_usda = pd.read_sql("""
-        SELECT Commodity, Value FROM yields 
-        WHERE [Data Item] IN (
-            'SORGHUM, GRAIN - PRICE RECEIVED, MEASURED IN $ / BU',
-            'HAY, ALFALFA - PRICE RECEIVED, MEASURED IN $ / TON'
-        ) AND Year BETWEEN 2020 AND 2024
-    """, con)
-    pm_usda = pr_usda.groupby("Commodity").Value.mean()
-
-    # 3. جلب أسعار العقود الآجلة للقمح والذرة والصوجا
-    p = pd.read_sql("SELECT Crop_Name, Close FROM prices WHERE Year >= 2022", con)
-    pm = p.groupby("Crop_Name").Close.mean() / 100.0            # cents/bu -> $/bu
-
-    price = {
-        24: pm.get("Wheat_Blé"),
-        1:  pm.get("Corn_Mais"),
-        5:  pm.get("Soybeans_Soja"),
-        4:  pm_usda.get("SORGHUM"),   # سعر السورغو الحقيقي من USDA ($/bu)
-        36: pm_usda.get("HAY"),       # سعر الفصة الحقيقي من USDA ($/ton)
-    }
-
-    com = {24: "WHEAT", 4: "SORGHUM", 1: "CORN", 5: "SOYBEANS"}
-    rev = {c: float(yl.get(com[c], YIELD_BU_AC[c])) * float(price[c]) for c in com if pd.notna(price[c])}
-    rev[36] = YIELD_BU_AC[36] * float(price[36])
-    rev[61] = 0.0
-    return rev
-
-def scenario_metrics(model, cols, feat, rev, cell_ids=None):
-    """For each cell and scenario: predicted (cycle-average) criteria + uncertainty."""
-    cells = feat.groupby("cell_id").agg(
-        precip_gs=("precip_gs", "mean"), t2m_gs=("t2m_gs", "mean"),
-        sm_root_gs=("sm_root_gs", "mean"), clay_surf=("clay_surf", "first"),
-        soil_carbon_surf=("soil_carbon_surf", "first"),
-        slope_deg=("slope_deg", "first"), lat=("lat", "first"),
-        lon=("lon", "first")).dropna().reset_index()
-    out = {}
-    for sid, (_, seq) in SCENARIOS.items():
-        rows = []
-        for i, crop in enumerate(seq):                       # each year of the cycle
-            d = cells.copy()
-            d["cdl_code"] = crop
-            d["crop_prev1"] = seq[i - 1]
-            d["crop_prev2"] = seq[i - 2] if len(seq) > 1 else seq[i - 1]
-            m, s = predict_with_uncertainty(model, design(d)[cols])
-            rows.append((m, s, crop))
-        mean = np.mean([r[0] for r in rows], 0)
-        std = np.mean([r[1] for r in rows], 0)
-        income = np.mean([rev[r[2]] for r in rows])
-        soil = np.mean([SOIL_PRIOR[r[2]] for r in rows])
-        bare = mean[:, 2]
-        erosion = bare * (1 + cells.slope_deg.values)         # bare months x slope
-        out[sid] = pd.DataFrame(dict(
-            cell_id=cells.cell_id, water_use=mean[:, 1], income=income,
-            soil=soil, erosion=erosion, vigor=mean[:, 0], bare=bare,
-            uncertainty=std.mean(1) / (std.mean(1).max() + 1e-9)))
-    return out
-
-
-def score(metrics, w, ref="A_current", full_effect=0.30):
-    """Score each scenario RELATIVE TO THE FARMER'S CURRENT ROTATION.
-    For each criterion: % change vs current, where a +/-30% change = full score (+1 / -1).
-    (Min-max stretching was rejected: it blows tiny differences up to 0-1.)
-    Result > 0  => better than what the farmer does now, weighted by AHP priorities."""
-    ids = list(metrics)
-    sign = {"water_use": -1, "income": 1, "soil": 1, "erosion": -1, "vigor": 1}
-    col = dict(zip(CRITERIA, ["water_use", "income", "soil", "erosion", "vigor"]))
-    base = metrics[ref]
-    res = {}
-    for s in ids:
-        tot = 0
-        for c, wi in zip(CRITERIA, w):
-            k = col[c]
-            rel = sign[k] * (metrics[s][k].values - base[k].values) / (full_effect * np.abs(base[k].values) + 1e-9)
-            tot = tot + wi * np.clip(rel, -1, 1)
-        res[s] = tot
-    return pd.DataFrame(res, index=base.cell_id)
-
-
-# ----------------------------------------------- 4. weather -> irrigation ----
-def irrigation_advice(lat, lon, soil_moisture_frac=None, rain_skip_mm=6.0, prob_skip=60):
-    """Free Open-Meteo forecast (no API key). Returns plain-language advice.
-    Swap/add: NASA POWER (history), GPM IMERG 'Early/Late' run (near-real-time)."""
-    import requests
-    url = "https://api.open-meteo.com/v1/forecast"
-    r = requests.get(url, timeout=15, params=dict(
-        latitude=lat, longitude=lon, timezone="auto", forecast_days=3,
-        daily="precipitation_sum,precipitation_probability_max,"
-              "et0_fao_evapotranspiration,temperature_2m_max")).json()["daily"]
-    rain48 = sum(r["precipitation_sum"][:2])
-    prob = max(r["precipitation_probability_max"][:2])
-    et0 = sum(r["et0_fao_evapotranspiration"][:2])
-    tmax = max(r["temperature_2m_max"][:2])
-    if rain48 >= rain_skip_mm and prob >= prob_skip:
-        msg, code = (f"WAIT - about {rain48:.0f} mm of rain is likely in the next 48 h "
-                     f"({prob}% chance). Irrigating now would waste water.", "green")
-    elif soil_moisture_frac is not None and soil_moisture_frac < 0.10 and tmax > 35:
-        msg, code = ("IRRIGATE - very dry root zone, heat >35 C and no useful rain coming.", "red")
-    else:
-        msg, code = (f"CHECK FIELD - little rain expected ({rain48:.0f} mm); "
-                     f"crop water demand ~{et0:.0f} mm over 2 days.", "yellow")
-    return dict(advice=msg, level=code, rain48_mm=rain48, rain_prob=prob, et0_48h_mm=et0,
-                note="Decision support only - confirm with local knowledge.")
-
-
-# ----------------------------------------------------------------- main ----
-def main(db, out):
-    os.makedirs(out, exist_ok=True)
-    if not os.path.exists(db):
-        raise SystemExit(f"Database '{db}' not found in {os.getcwd()}. "
-                         "Run 01_build_database.py first (or pass --db with the full path).")
-    con = sqlite3.connect(db)
-    try:
-        _run(con, db, out)
-    finally:
-        con.close()          # always release the file (avoids Windows "file in use")
-
-
-def _run(con, db, out):
-    tables = {r[0] for r in con.execute("select name from sqlite_master where type='table'")}
-    if "features" not in tables:
-        raise SystemExit(f"'{db}' has no 'features' table (found: {sorted(tables) or 'none'}). "
-                         "01_build_database.py did not finish: re-run it and wait for 'OK ->'.")
-    feat = pd.read_sql("select * from features", con)
-
-    model, cols, d, rep = train(feat)
-    print("Spatial-block CV  (R2 RF vs per-crop-mean baseline):")
-    for t, v in rep.items():
-        print(f"  {t:18s} RF={v['RF_r2']:.2f}  baseline={v['baseline_r2']:.2f}")
-    imp = pd.Series(model.feature_importances_, index=cols).sort_values(ascending=False)
-    print("Top drivers:\n", imp.head(8).round(3).to_string())
-
-    rev = economics(con)
-    print("Gross revenue $/acre:", {CROPS[k]: round(v) for k, v in rev.items()})
-    metrics = scenario_metrics(model, cols, feat, rev)
-
-    # Example of a REAL expert pairwise matrix (order = CRITERIA). Slider profiles are
-    # always "consistent" by construction, so CR only means something for matrices like this.
-    expert = [[1, 3, 2, 4, 2], [1/3, 1, 1/2, 2, 1], [1/2, 2, 1, 3, 1],
-              [1/4, 1/2, 1/3, 1, 1/2], [1/2, 1, 1, 2, 1]]
-    w_e, cr_e = ahp(expert)
-    print("Expert AHP weights:", dict(zip(CRITERIA, w_e.round(3).tolist())), "CR =", round(cr_e, 3))
-
-    result = {"meta": dict(scenarios={k: v[0] for k, v in SCENARIOS.items()},
-                           criteria=CRITERIA, cv=rep,
-                           disclaimer="Decision support - not a replacement for farmer/agronomist judgement."),
-              "profiles": {}, "cells": {}}
-    for name, pri in PROFILES.items():
-        w, cr = ahp(matrix_from_sliders(pri))
-        sc = score(metrics, w)
-        result["profiles"][name] = dict(weights=dict(zip(CRITERIA, np.round(w, 3))),
-                                        consistency_ratio=round(abs(cr), 3),
-                                        best_share={k: float((sc.idxmax(axis=1) == k).mean())
-                                                    for k in SCENARIOS})
-    # raw criteria per cell -> front end re-weights live with the farmer's sliders
-    ids = list(SCENARIOS)
-    base = metrics[ids[0]]
-    for i, cid in enumerate(base.cell_id):
-        result["cells"][cid] = {s: [round(float(metrics[s][c].iloc[i]), 3)
-                                    for c in ("water_use", "income", "soil",
-                                              "erosion", "vigor", "uncertainty")]
-                                for s in ids}
-    with open(os.path.join(out, "cell_scenarios.json"), "w") as f:
-        json.dump(result, f)
-    flat = [dict(cell_id=cid, scenario=s, scenario_name=SCENARIOS[s][0],
-                 water_use_mm=v[0], income_usd_ac=v[1], soil_score=v[2],
-                 erosion_index=v[3], vigor_ndvi=v[4], uncertainty=v[5])
-            for cid, sc in result["cells"].items() for s, v in sc.items()]
-    pd.DataFrame(flat).to_csv(os.path.join(out, "cell_scenarios.csv"),
-                              index=False, encoding="utf-8-sig")
-    print("wrote", os.path.join(out, "cell_scenarios.json"))
-    joblib.dump({"model": model, "cols": list(cols)}, "rf_global_model.pkl")
-
-def fetch_global_climate_soil(lat, lon):
-    """جلب بيانات المناخ (أمطار، حرارة، رطوبة الجذور) لأي إحداثيات في العالم من Open-Meteo"""
-    url = (
-        f"https://archive-api.open-meteo.com/v1/archive?"
-        f"latitude={lat}&longitude={lon}&start_date=2024-04-01&end_date=2024-09-30"
-        f"&daily=precipitation_sum,temperature_2m_mean"
-        f"&hourly=soil_moisture_28_to_100cm&timezone=auto"
-    )
-    res = requests.get(url, timeout=15).json()
-    daily = res.get("daily", {})
-    hourly = res.get("hourly", {})
-
-    precip_gs = float(np.nansum(daily.get("precipitation_sum", [250.0])))
-    t2m_gs = float(np.nanmean(daily.get("temperature_2m_mean", [22.0])))
-    sm_root = float(np.nanmean(hourly.get("soil_moisture_28_to_100cm", [0.22])))
-
-    return {
-        "precip_gs": precip_gs,
-        "t2m_gs": t2m_gs if not np.isnan(t2m_gs) else 22.0,
-        "sm_root_gs": sm_root if not np.isnan(sm_root) else 0.22,
-    }
-
-
-def predict_anywhere_world(lat, lon, crop_0, crop_1, crop_2, has_well=False, available_crops=None, profile="water_saver"):
-    """تشتغل في أي بقعة في العالم باستخدام Open-Meteo + مدخلات الفلاح للمحاصيل السابقة والمردود المتوقع"""
-    if not os.path.exists("rf_global_model.pkl"):
-        main("farm.db", "web")
-    bundle = joblib.load("rf_global_model.pkl")
-    rf_model, cols = bundle["model"], bundle["cols"]
-
-    env = fetch_global_climate_soil(lat, lon)
-
-    # متوسطات اقتصادية مرجعية ومردود أساسي ($/acre و qx/ha)
-    rev_ref = {24: 260.0, 4: 320.0, 1: 680.0, 5: 560.0, 36: 850.0, 61: 0.0}
-    base_yields = {24: 42.0, 4: 68.0, 1: 145.0, 5: 48.0, 36: 4.5, 61: 0.0}
-    to_qx_ha = {24: 0.672, 4: 0.627, 1: 0.627, 5: 0.672, 36: 22.417, 61: 0.0}
-
-    # محاكاة السيناريوهات الأربعة عبر Random Forest العالمي مع تمرير تاريخ المحاصيل
-    raw_scenarios = {}
-    for sid, (label, seq) in SCENARIOS.items():
-        sim_rows = []
-        for idx, c_next in enumerate(seq):
-            p1 = crop_0 if idx == 0 else seq[idx - 1]
-            p2 = crop_1 if idx == 0 else (crop_0 if idx == 1 else seq[idx - 2])
-            sim_rows.append({
-                "precip_gs": env["precip_gs"],
-                "t2m_gs": env["t2m_gs"],
-                "sm_root_gs": env["sm_root_gs"] + (0.04 if has_well else 0.0),
-                "clay_surf": 25.0,
-                "soil_carbon_surf": 1.8,
-                "slope_deg": 1.5,
-                "cdl_code": c_next,
-                "crop_prev1": p1,
-                "crop_prev2": p2,
-            })
-        df_sim = pd.DataFrame(sim_rows)
-        X_sim = design(df_sim)[cols]
-        preds = rf_model.predict(X_sim)  # [ndvi_gs_max, et_gs, bare_months]
-        ndvi_m, et_m, bare_m = preds.mean(axis=0)
-
-        soil_sc = round(float(np.mean([SOIL_PRIOR[c] for c in seq])), 3)
-        inc_m = round(float(np.mean([rev_ref[c] * (ndvi_m / 0.55) for c in seq])), 2)
-        eros = round(float(bare_m * 1.5), 2)
-        raw_scenarios[sid] = [round(float(et_m), 1), inc_m, soil_sc, eros, round(float(ndvi_m), 3), 0.15]
-
-    w, _ = ahp(matrix_from_sliders(PROFILES[profile]))
-    base = raw_scenarios["A_current"]
-    sign = [-1, 1, 1, -1, 1]
-
-    # معامل حساسية كل محصول للجفاف (FAO Ky) والاحتياج المائي (mm)
-    ky_factor = {24: 1.0, 4: 0.9, 1: 1.25, 5: 0.85, 36: 1.1, 61: 0.0}
-    water_need = {24: 350.0, 4: 320.0, 1: 500.0, 5: 400.0, 36: 650.0, 61: 0.0}
-
-    detailed_results = {}
-    for sid, vals in raw_scenarios.items():
-        tot_score = sum(w[i] * float(np.clip(sign[i] * (vals[i] - base[i]) / (0.30 * abs(base[i]) + 1e-9), -1, 1)) for i in range(5))
-        vigor_factor = vals[4] / 0.55
-
-        harvest_breakdown = []
-        adj_incomes = []
-        for code in SCENARIOS[sid][1]:
-            if code == 61:
-                harvest_breakdown.append({"crop": "Fallow (بور)", "expected_yield_metric": "0 (راحة للأرض)"})
-                adj_incomes.append(0.0)
-            else:
-                if has_well:
-                    water_stress_mult = 1.0
-                else:
-                    supply_ratio = min(1.0, (env["precip_gs"] + 80.0) / water_need[code])
-                    water_stress_mult = max(0.25, 1.0 - ky_factor[code] * (1.0 - supply_ratio))
-
-                final_mult = vigor_factor * water_stress_mult
-                y_qx = round(base_yields[code] * final_mult * to_qx_ha[code], 1)
-                harvest_breakdown.append({
-                    "crop": CROPS[code],
-                    "expected_yield_metric": f"{y_qx} qx/ha"
-                })
-                adj_incomes.append(rev_ref[code] * final_mult)
-
-        vals_adj = list(vals)
-        vals_adj[1] = round(float(np.mean(adj_incomes)), 2)
-
-        detailed_results[sid] = {
-            "name": SCENARIOS[sid][0],
-            "score": round(tot_score, 3),
-            "expected_harvest": harvest_breakdown,
-            "criteria": {
-                "water_use_mm": vals_adj[0],
-                "income_usd_ac": vals_adj[1],
-                "soil_score": vals_adj[2],
-                "erosion_index": vals_adj[3],
-                "vigor_ndvi": vals_adj[4],
-                "uncertainty": vals_adj[5],
-            }
-        }
-
-    match_note = f"🌍 تحليل عالمي مباشر عبر Open-Meteo (أمطار الموسم: {env['precip_gs']:.0f} mm | الحرارة: {env['t2m_gs']:.1f}°C)."
-    if available_crops and len(available_crops) > 0:
-        avail_set = set(available_crops)
-        exact_matches = {sid: res for sid, res in detailed_results.items() if avail_set.issubset(set(SCENARIOS[sid][1]))}
-        partial_matches = {sid: res for sid, res in detailed_results.items() if len(avail_set.intersection(set(SCENARIOS[sid][1]))) > 0}
-        if exact_matches:
-            detailed_results = exact_matches
-            match_note += " ✅ تم استغلال جميع بذورك المتوفرة."
-        elif partial_matches:
-            detailed_results = partial_matches
-            match_note += " ⚠️ تم اقتراح أفضل دورة تستغل جزءاً من بذورك."
-
-    ranked = sorted(detailed_results.items(), key=lambda x: x[1]["score"], reverse=True)
-    return {
-        "status": "ok",
-        "seed_match_note": match_note,
-        "best_recommendation": ranked[0][1]["name"],
-        "scenarios": dict(ranked)
-    }
-def predict_from_latlon(lat, lon, has_well=False, available_crops=None, db="farm.db", scenarios_json="web/cell_scenarios.json", profile="water_saver"):
-    """
-    تستقبل إحداثيات GPS + سؤال هل يملك الفلاح بئراً (has_well: True/False)
-    وتعيد:
-    1. تشخيص المياه الجوفية وأقرب بئر مسجل
-    2. المعايير الفيزيائية + المردود المتوقع (bu/ac و qx/ha) لكل سيناريو
-    3. أفضل دورة زراعية مقترحة
-    """
-    con = sqlite3.connect(db)
-    cells = pd.read_sql(
-        "SELECT cell_id, lat, lon, rotation_class, gw_depth_recent_ft, gw_trend_ft_yr FROM cells", con
-    )
-    wells = pd.read_sql("SELECT USGS_ID, lat, lon, DEPTH_OF_WELL, USE_OF_WATER_PRIMARY FROM wells", con)
-    
-    # جلب متوسط المردود الرسمي من USDA (آخر 5 سنوات)
-    y_df = pd.read_sql("""
-        SELECT Commodity, Value FROM yields 
-        WHERE [Data Item] IN (
-            'CORN, GRAIN - YIELD, MEASURED IN BU / ACRE',
-            'WHEAT, WINTER - YIELD, MEASURED IN BU / ACRE',
-            'SORGHUM, GRAIN - YIELD, MEASURED IN BU / ACRE',
-            'SOYBEANS - YIELD, MEASURED IN BU / ACRE'
-        )
-    """, con)
-    con.close()
-
-    # 1. البحث عن أقرب قطعة أرض (cell_id)
-    kx = 111.32 * np.cos(np.radians(lat))
-    ky = 110.57
-    dist_km = np.sqrt(((cells["lon"] - lon) * kx) ** 2 + ((cells["lat"] - lat) * ky) ** 2)
-    nearest_idx = dist_km.idxmin()
-    nearest_cell = cells.loc[nearest_idx]
-    min_dist = float(dist_km.loc[nearest_idx])
-
-    if min_dist > 5.0:
-        return {"status": "out_of_bounds", "message": f"النقطة بعيدة عن منطقة الدراسة بـ {min_dist:.1f} كم."}
-
-    # 2. تشخيص البئر والمياه الجوفية
-    wells_valid = wells.dropna(subset=["lat", "lon"]).copy()
-    w_dist = np.sqrt(((wells_valid["lon"] - lon) * kx) ** 2 + ((wells_valid["lat"] - lat) * ky) ** 2)
-    w_idx = w_dist.idxmin()
-    nearest_well = wells_valid.loc[w_idx]
-    well_dist_km = float(w_dist.loc[w_idx])
-
-    gw_depth_ft = float(nearest_cell["gw_depth_recent_ft"]) if pd.notna(nearest_cell["gw_depth_recent_ft"]) else None
-    gw_depth_m = round(gw_depth_ft * 0.3048, 1) if gw_depth_ft else None
-    gw_trend_ft = float(nearest_cell["gw_trend_ft_yr"]) if pd.notna(nearest_cell["gw_trend_ft_yr"]) else 0.0
-
-    if has_well:
-        if gw_trend_ft > 2.0:
-            well_advice = (f"لديك بئر، لكن منسوب المياه الجوفية في منطقتك ينخفض بسرعة ({gw_trend_ft:.1f} قدم/سنة) "
-                           f"على عمق {gw_depth_m} متر. يُنصح بتجنب المحاصيل المستنزفة للماء (مثل الفصة) واعتماد الري التكميلي الذكي.")
-        else:
-            well_advice = (f"لديك بئر ومنسوب المياه مستقر نسبياً على عمق {gw_depth_m} متر. "
-                           "يمكنك اعتماد دورات زراعية ذات مردودية عالية مع مراقبة رطوبة التربة.")
-    else:
-        drilling_feasible = (gw_depth_m is not None and gw_depth_m < 60 and gw_trend_ft < 2.5)
-        well_advice = (f"لا تملك بئراً حالياً. أقرب بئر مسجل يبعد {well_dist_km:.2f} كم (عمقه {nearest_well['DEPTH_OF_WELL']} قدم). "
-                       f"عمق المياه الجوفية تحت أرضك يُقدّر بـ {gw_depth_m} متر — "
-                       + ("حفر بئر جديد مُجدٍ تقنياً هنا." if drilling_feasible else "تكلفة الحفر مرتفعة والمياه عميقة؛ نوصي بالزراعات البعلية المقاومة للجفاف."))
-
-    # 3. تحضير المردود المرجعي لكل محصول
-    usda_avg = y_df.groupby("Commodity")["Value"].tail(5).groupby(y_df["Commodity"]).mean().to_dict()
-    base_yields = {
-        24: usda_avg.get("WHEAT", 42.0),     # bu/ac
-        4:  usda_avg.get("SORGHUM", 68.0),   # bu/ac
-        1:  usda_avg.get("CORN", 145.0),     # bu/ac
-        5:  usda_avg.get("SOYBEANS", 48.0),  # bu/ac
-        36: 4.5,                             # ton/ac (Alfalfa)
-        61: 0.0
-    }
-    # معامل التحويل من bu/acre إلى قنطار/هكتار (qx/ha) تقريبي
-    to_qx_ha = {24: 0.672, 4: 0.627, 1: 0.627, 5: 0.672, 36: 22.417, 61: 0.0}
-
-    # 4. حساب النتائج والمردود المتوقع لكل سيناريو
-    with open(scenarios_json, "r", encoding="utf-8") as f:
-        data = json.load(f)
-
-    cid = nearest_cell["cell_id"]
-    raw_scenarios = data["cells"][cid]
-    w, _ = ahp(matrix_from_sliders(PROFILES[profile]))
-    base = raw_scenarios["A_current"]
-    sign = [-1, 1, 1, -1, 1]
-
-    detailed_results = {}
-    for sid, vals in raw_scenarios.items():
-        tot_score = sum(
-            w[i] * float(np.clip(sign[i] * (vals[i] - base[i]) / (0.30 * abs(base[i]) + 1e-9), -1, 1))
-            for i in range(5)
-        )
-
-        # حساب المردود المتوقع لكل محصول في الدورة بناءً على قوة النمو (NDVI) المتوقعة للخلية
-        vigor_factor = vals[4] / 0.55  # تعديل المردود حسب NDVI المتوقع لهذه الخلية
-        seq_codes = SCENARIOS[sid][1]
-        harvest_breakdown = []
-        for code in seq_codes:
-            if code == 61:
-                harvest_breakdown.append({"crop": "Fallow (بور)", "expected_yield": "0 (راحة للأرض)"})
-            else:
-                unit = "ton/ac" if code == 36 else "bu/ac"
-                y_ac = round(base_yields[code] * vigor_factor, 1)
-                y_ha = round(y_ac * to_qx_ha[code], 1)
-                harvest_breakdown.append({
-                    "crop": CROPS[code],
-                    "expected_yield_imperial": f"{y_ac} {unit}",
-                    "expected_yield_metric": f"{y_ha} qx/ha"
-                })
-
-        detailed_results[sid] = {
-            "name": SCENARIOS[sid][0],
-            "score": round(tot_score, 3),
-            "expected_harvest": harvest_breakdown,
-            "criteria": {
-                "water_use_mm": vals[0],
-                "income_usd_ac": vals[1],
-                "soil_score": vals[2],
-                "erosion_index": vals[3],
-                "vigor_ndvi": vals[4],
-                "uncertainty": vals[5],
-            }
-        }
-    # فلترة الدورات بناءً على البذور المتوفرة لدى الفلاح (إن وجدت)
-    match_note = "تم تقييم جميع الدورات الزراعية المتاحة."
-    if available_crops and len(available_crops) > 0:
-        avail_set = set(available_crops)
-        # البحث عن السيناريوهات التي تحتوي على كل أو بعض البذور المتوفرة عند الفلاح
-        exact_matches = {
-            sid: res for sid, res in detailed_results.items()
-            if avail_set.issubset(set(SCENARIOS[sid][1]))
-        }
-        partial_matches = {
-            sid: res for sid, res in detailed_results.items()
-            if len(avail_set.intersection(set(SCENARIOS[sid][1]))) > 0
-        }
-
-        if exact_matches:
-            detailed_results = exact_matches
-            match_note = "✅ تم العثور على دورات زراعية تستغل جميع البذور المتوفرة لديك بالكامل."
-        elif partial_matches:
-            detailed_results = partial_matches
-            match_note = "⚠️ لم نجد دورة تضم كل بذورك معاً، فاقترحنا أفضل الدورات التي تستغل جزءاً منها وتكملها بمحاصيل مناسبة لأرضك."
-        else:
-            match_note = "❌ البذور المختارة لا تتوافق مع الدورات القياسية لهذه المنطقة؛ إليك أفضل البدائل المقترحة لأرضك."
-
-    ranked = sorted(detailed_results.items(), key=lambda x: x[1]["score"], reverse=True)
-
-    return {
-        "status": "ok",
-        "cell_id": cid,
-        "distance_km": round(min_dist, 2),
-        "groundwater_and_well": {
-            "farmer_has_well": has_well,
-            "estimated_water_depth_m": gw_depth_m,
-            "water_level_trend_ft_yr": round(gw_trend_ft, 2),
-            "nearest_registered_well_id": nearest_well["USGS_ID"],
-            "nearest_well_distance_km": round(well_dist_km, 2),
-            "nearest_well_depth_ft": nearest_well["DEPTH_OF_WELL"],
-            "advice": well_advice
-        },
-        "seed_match_note": match_note,
-        "best_recommendation": ranked[0][1]["name"],
-        "scenarios": dict(ranked)
-    }
-
-if __name__ == "__main__":
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--db", default="farm.db")
-    ap.add_argument("--out", default="web")
-    a, _ = ap.parse_known_args()   # ignores Jupyter's "-f kernel.json"
-    main(a.db, a.out)
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AgroShift</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;600;800&family=Cairo:wght@400;600;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+:root{--g:#0f3d28;--g2:#2f8f57;--lime:#b9e769;--bg:#f2f6f3;--c:#fff;--t:#14231a;--m:#62786b;--b:#dde8e1;--r:#d0472f;--y:#d99a1c;--bl:#2a74b8;--sh:0 6px 24px rgba(15,61,40,.07)}
+*{box-sizing:border-box}body{margin:0;font:15px/1.55 "Plus Jakarta Sans","Cairo","Segoe UI",sans-serif;background:var(--bg);color:var(--t);display:flex;min-height:100vh}
+[dir=rtl] body,[dir=rtl]{font-family:"Cairo","Plus Jakarta Sans",sans-serif}
+aside{width:262px;background:linear-gradient(180deg,#0f3d28,#1a5c3a);color:#cfe6d7;padding:20px 14px;position:sticky;top:0;height:100vh;overflow:auto;flex:none}
+.logo{display:flex;gap:10px;align-items:center;margin:0 6px 14px}.logo i{font-style:normal;background:var(--g2);width:42px;height:42px;border-radius:12px;display:grid;place-items:center;font-size:22px}
+.logo b{font-size:19px;color:#fff;display:block;line-height:1.1}.logo small{color:#9cc5aa;font-size:12px}
+.gt{font-size:11px;letter-spacing:.08em;color:#7fae90;margin:16px 10px 4px;font-weight:600}
+aside a{display:flex;gap:10px;padding:8px 12px;border-radius:10px;color:inherit;cursor:pointer;font-size:14px;transition:.15s}
+aside a:hover{background:rgba(255,255,255,.08)}aside a.on{background:var(--lime);color:#0f3d28;font-weight:600}
+main{flex:1;min-width:0}header{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:12px 28px;background:rgba(255,255,255,.9);backdrop-filter:blur(8px);border-bottom:1px solid var(--b);position:sticky;top:0;z-index:900}
+header .sp{flex:1}.bc{color:var(--m);font-size:13px}
+select,input,button{font:inherit;padding:8px 12px;border:1px solid var(--b);border-radius:10px;background:#fff;color:var(--t)}
+button{cursor:pointer}button:hover{border-color:var(--g2)}button.p{background:var(--g2);color:#fff;border:0;font-weight:600;padding:11px 20px}button.p:hover{background:var(--g)}
+.pg{display:none;padding:26px 28px 50px;max-width:1200px}.pg.on{display:block}
+.card{background:var(--c);border:1px solid var(--b);border-radius:18px;padding:20px;margin-bottom:18px;box-shadow:var(--sh)}
+h2{margin:0 0 4px;font-size:26px;font-weight:800;color:var(--g)}h3{margin:0 0 10px;font-size:16px;color:var(--g)}.sub{color:var(--m);margin:0 0 18px}
+.map{height:420px;border-radius:14px;z-index:1}.grid{display:grid;grid-template-columns:1fr 1fr;gap:18px}.tb{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px}
+.kp{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:14px;margin-bottom:18px}.k{background:var(--c);border:1px solid var(--b);border-radius:16px;padding:14px 16px;box-shadow:var(--sh)}
+.k small{color:var(--m);display:block}.k b{font-size:24px;font-weight:800}.k em{font-style:normal;font-size:12px;color:var(--m)}
+.k.l1{border-top:4px solid var(--y)}.k.l2{border-top:4px solid var(--r)}.k.l0{border-top:4px solid var(--g2)}
+.sl{display:grid;grid-template-columns:150px 1fr 26px;gap:8px;align-items:center;margin:6px 0}.sl input{padding:0;accent-color:var(--g2);width:100%}
+.bar{height:10px;background:#e6eee9;border-radius:6px;overflow:hidden}.bar i{display:block;height:100%;background:var(--g2)}
+.row{display:grid;grid-template-columns:150px 1fr 48px;gap:8px;align-items:center;margin:5px 0;font-size:14px}
+table{width:100%;border-collapse:collapse;font-size:14px}th,td{padding:8px;border-bottom:1px solid var(--b);text-align:start}th{color:var(--m);font-weight:600}
+.pill{display:inline-block;padding:2px 11px;border-radius:12px;background:#e3f2e8;color:var(--g);margin:2px;font-size:13px;font-weight:600}.w{background:#fbe9e4;color:var(--r)}
+.note{border-inline-start:4px solid var(--y);background:#fbf5e3;padding:10px 14px;border-radius:8px;margin:8px 0}.ok{border-color:var(--g2);background:#e8f5ed}
+.hide{display:none!important}.kv{display:grid;grid-template-columns:auto 1fr;gap:4px 14px}.kv b{color:var(--m);font-weight:600}
+.chips button{border-radius:20px;padding:6px 14px}canvas{max-height:340px}#al{position:fixed;inset-inline-end:28px;top:58px;width:320px;background:#fff;border:1px solid var(--b);border-radius:14px;box-shadow:var(--sh);padding:14px;display:none}
+.leg{font-size:12px;color:var(--m)}
+@media(max-width:860px){body{display:block}aside{width:auto;height:auto;position:static}.grid{grid-template-columns:1fr}.pg{padding:18px}}
+@media print{aside,header,.tb,button,.map{display:none!important}.pg{display:none}.pg.on{display:block}}
+</style></head><body>
+<aside><div class="logo"><i>🌱</i><div><b>AgroShift</b><small data-i="tag"></small></div></div><nav id="nav"></nav></aside>
+<main><header><span class="bc" id="bc"></span><span class="sp"></span>
+<select id="lg"><option value="en">English</option><option value="fr">Français</option><option value="ar">العربية</option></select>
+<button id="ex" data-i="export"></button><button id="pr" data-i="print"></button><button id="alb">🔔 <span data-i="alerts"></span></button></header><div id="al"></div>
+
+<section class="pg on" id="home"><h2 data-i="h_home"></h2><p class="sub" data-i="s_home"></p>
+<div class="card"><h3 data-i="draw"></h3><div class="tb"><button class="p" id="bd" data-i="b_draw"></button><button id="bu" data-i="b_undo"></button><button id="bf" data-i="b_fin"></button><button id="bc2" data-i="b_clr"></button><button id="bl" data-i="b_loc"></button>
+<input id="q" placeholder="🔎" style="flex:1;min-width:140px"><button class="p" id="qb" data-i="b_find" style="padding:9px 24px;font-size:15px;min-width:105px"></button></div><div id="map" class="map"></div><p class="leg" id="hint" data-i="hint"></p>
+<div class="grid" style="margin-top:12px"><div><h3 data-i="coords"></h3><div id="co" class="sub"></div></div><div><h3 data-i="weather"></h3><div id="wx" class="sub">–</div></div></div></div>
+<div class="card"><h3 data-i="ahp"></h3><p class="sub" data-i="ahp_s"></p><div class="chips tb" id="presets"></div><div id="sl"></div>
+<label><input type="checkbox" id="well" style="width:auto"> <span data-i="well"></span></label><br><br><button class="p" id="go" data-i="run"></button></div>
+<div id="res" class="hide">
+<div class="card"><h3 data-i="r_rf"></h3><div id="o_rf"></div></div>
+<div class="card"><h3 data-i="r_land"></h3><div id="o_land"></div></div>
+<div class="card"><h3 data-i="r_ahp"></h3><div id="o_ahp"></div></div>
+<div class="card hide" id="yf"><h3 data-i="y_t"></h3><p class="sub" data-i="y_s"></p><div id="yr"></div><button id="ya" data-i="y_add"></button> <button class="p" id="yg" data-i="y_go"></button></div>
+<div class="card"><h3 data-i="r_adv"></h3><div id="o_adv"></div><div class="tb" style="margin-top:12px"><input id="fname" data-ph="fname"><button id="fsave" data-i="save"></button></div></div></div>
+<div class="card"><h3 data-i="fields"></h3><div id="fl" class="sub"></div></div></section>
+<div id="dyn"></div>
+<section class="pg" id="rot"><h2 data-i="n_rot"></h2><p class="sub" data-i="s_rot"></p><div id="o_rot"></div><div class="card"><h3 data-i="facts"></h3><div style="overflow-x:auto" id="facts"></div></div></section>
+<section class="pg" id="strat"><h2 data-i="n_strat"></h2><p class="sub" data-i="s_strat"></p><div id="o_strat"></div></section>
+<section class="pg" id="meth"><h2 data-i="n_meth"></h2><div class="card" id="m_body"></div></section>
+<section class="pg" id="about"><h2 data-i="n_about"></h2><div class="card" id="a_body"></div></section>
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<script>
+const $=s=>document.querySelector(s),CR=["water","income","soil","erosion","resilience"];
+const K={tag:["Crop-rotation intelligence","Intelligence de rotation","ذكاء الدورة الزراعية"],
+g_ov:["OVERVIEW","VUE D’ENSEMBLE","نظرة عامة"],g_mon:["MONITORING","SUIVI","المراقبة"],g_an:["ANALYSIS","ANALYSE","التحليل"],g_ds:["DECISION SUPPORT","AIDE À LA DÉCISION","دعم القرار"],g_sc:["SCIENCE","SCIENCE","العلم"],
+n_home:["Home","Accueil","الرئيسية"],n_dash:["Environmental dashboard","Tableau de bord","لوحة البيئة"],n_soil:["Soil moisture","Humidité du sol","رطوبة التربة"],n_rain:["Rainfall","Précipitations","الأمطار"],n_clim:["Climate & temperature","Climat et température","المناخ والحرارة"],n_veg:["Vegetation","Végétation","الغطاء النباتي"],
+n_nasa:["NASA data explorer","Explorateur NASA","مستكشف بيانات ناسا"],n_risk:["Agricultural risk maps","Cartes de risque","خرائط المخاطر الزراعية"],n_hist:["Historical analysis","Analyse historique","التحليل التاريخي"],n_rot:["Crop rotation explorer","Explorateur de rotation","مستكشف الدورة الزراعية"],n_strat:["Strategy comparison","Comparaison des stratégies","مقارنة الاستراتيجيات"],n_meth:["Methodology & data","Méthodologie et données","المنهجية والبيانات"],n_about:["About AgroShift","À propos d’AgroShift","حول المنصة"],
+export:["Export","Exporter","تصدير"],print:["Print / PDF","Imprimer / PDF","طباعة / PDF"],alerts:["Alerts","Alertes","تنبيهات"],noal:["No alerts yet. Open the dashboard to compute risks.","Aucune alerte. Ouvrez le tableau de bord pour calculer les risques.","لا تنبيهات بعد. افتح لوحة البيئة لحساب المخاطر."],
+h_home:["Plan your field","Planifiez votre parcelle","خطّط لحقلك"],s_home:["Draw your field anywhere in the world, set your priorities and get a rotation plan.","Dessinez votre parcelle n’importe où, réglez vos priorités et obtenez un plan de rotation.","ارسم حقلك في أي مكان بالعالم، حدّد أولوياتك واحصل على خطة دورة زراعية."],
+draw:["1. Draw your field","1. Dessinez votre parcelle","1. ارسم حقلك"],b_draw:["Start drawing","Dessiner","ابدأ الرسم"],b_undo:["Undo point","Annuler","تراجع"],b_fin:["Finish","Terminer","إنهاء"],b_clr:["Clear","Effacer","مسح"],b_loc:["My location","Ma position","موقعي"],b_find:["Find place","Chercher","بحث"],
+hint:["Click the map to add corners, then press Finish. You need at least 3 points.","Cliquez sur la carte pour ajouter des coins, puis Terminer (3 points minimum).","انقر على الخريطة لإضافة الزوايا ثم اضغط إنهاء (3 نقاط على الأقل)."],
+coords:["Field coordinates (GPS)","Coordonnées (GPS)","إحداثيات الحقل (GPS)"],nopoly:["No field yet.","Pas encore de parcelle.","لا حقل بعد."],weather:["Weather today","Météo du jour","طقس اليوم"],
+ahp:["2. Your priorities (AHP)","2. Vos priorités (AHP)","2. أولوياتك (AHP)"],ahp_s:["Rate each criterion from 1 to 9. Weights are computed with the AHP method.","Notez chaque critère de 1 à 9. Les poids sont calculés par AHP.","قيّم كل معيار من 1 إلى 9. تُحسب الأوزان بطريقة AHP."],
+water:["Water saving","Économie d’eau","توفير الماء"],income:["Income","Revenu","الدخل"],soil:["Soil health","Santé du sol","صحة التربة"],erosion:["Erosion control","Lutte contre l’érosion","مكافحة التعرية"],resilience:["Vigor / resilience","Vigueur / résilience","قوة النمو / المرونة"],
+p_water_saver:["Water saver","Économe en eau","موفّر الماء"],p_profit_first:["Profit first","Rentabilité","الربح أولاً"],p_soil_builder:["Soil builder","Bâtisseur de sol","باني التربة"],
+well:["I already have a well on this field","J’ai déjà un puits","عندي بئر في هذا الحقل"],run:["Analyze my field","Analyser ma parcelle","حلّل حقلي"],
+r_ahp:["Your AHP weights","Vos poids AHP","أوزان AHP"],r_land:["Land report","Rapport sur le terrain","تقرير حالة الأرض"],r_rf:["Random Forest prediction (satellite history 2018-2024)","Prédiction Random Forest (historique satellite 2018-2024)","تنبؤ Random Forest (تاريخ الأقمار 2018-2024)"],r_adv:["Our advice","Nos conseils","نصيحتنا"],
+area:["Area","Surface","المساحة"],ha:["ha","ha","هكتار"],cell:["Nearest data cell","Cellule la plus proche","أقرب خلية بيانات"],dist:["distance","distance","المسافة"],rot_now:["Rotation 2018-2024","Rotation 2018-2024","الدورة 2018-2024"],ndvi:["Peak vigor (NDVI)","Vigueur max (NDVI)","أقصى قوة نمو (NDVI)"],bare:["Bare-soil months/yr","Mois de sol nu/an","أشهر التربة العارية/سنة"],def:["Water deficit (mm)","Déficit hydrique (mm)","العجز المائي (ملم)"],rain:["Growing-season rain (mm)","Pluie de saison (mm)","مطر موسم النمو (ملم)"],gwd:["Groundwater depth (m)","Profondeur nappe (m)","عمق المياه الجوفية (m)"],gwt:["Groundwater trend (ft/yr)","Tendance nappe (ft/an)","اتجاه المياه الجوفية (قدم/سنة)"],slope:["Slope (°)","Pente (°)","الانحدار (°)"],clay:["Clay (%)","Argile (%)","الطين (%)"],
+y_t:["Past agricultural history (General history)","Historique agricole général","التاريخ الزراعي العام للسابق"],y_s:["What crops did you grow previously on this land and what were the approximate yields?","Quelles cultures avez-vous cultivées auparavant et quels étaient les rendements ?","ما هي المحاصيل التي زرعتها سابقاً في هذه الأرض وما هي التقريب للمردود؟"],y_add:["Add past crop","Ajouter une culture","أضف محصولاً سابقاً"],y_go:["Recalculate","Recalculer","أعد الحساب"],yld:["Yield (qx/ha or bu/ac)","Rendement","المردود"],
+cv:["Model accuracy (R²): Random Forest vs per-crop average","Précision (R²) : Random Forest vs moyenne par culture","دقة النموذج (R²): Random Forest مقابل متوسط المحصول"],sc:["Score","Score","الدرجة"],wu:["Water (mm)","Eau (mm)","الماء (ملم)"],inc:["Income ($/ac)","Revenu ($/ac)","الدخل ($/فدان)"],vig:["Vigor","Vigueur","قوة النمو"],unc:["Uncertainty","Incertitude","عدم اليقين"],harv:["Expected harvest","Récolte attendue","الحصاد المتوقع"],best:["Recommended","Recommandé","موصى به"],warnw:["Not advised: groundwater falling fast","Déconseillé : nappe en baisse rapide","غير مُنصح: المياه الجوفية تنخفض بسرعة"],
+a_best:["Best rotation for your priorities:","Meilleure rotation pour vos priorités :","أفضل دورة حسب أولوياتك:"],
+a_w1:["Water table drops about {t} ft/yr at {d} m. Avoid water-hungry crops like alfalfa; use smart supplemental irrigation.","La nappe baisse d’environ {t} ft/an à {d} m. Évitez la luzerne ; pilotez l’irrigation d’appoint.","المنسوب ينخفض نحو {t} قدم/سنة على عمق {d} م. تجنّب الفصة واعتمد ريّاً تكميلياً ذكياً."],
+a_w2:["Water level looks stable ({d} m). You can choose higher-income rotations while tracking soil moisture.","Nappe stable ({d} m). Vous pouvez viser des rotations plus rentables en suivant l’humidité.","المنسوب مستقر ({d} م). يمكنك اختيار دورات أعلى دخلاً مع مراقبة الرطوبة."],
+a_nw:["No well: nearest registered well is {k} km away. Drilling looks {f}.","Pas de puits : le plus proche est à {k} km. Un forage semble {f}.","لا بئر: أقرب بئر مسجل على بعد {k} كم. الحفر يبدو {f}."],feas:["technically feasible","faisable","مُجدياً تقنياً"],nof:["costly; prefer drought-tolerant dryland crops","coûteux ; préférez des cultures pluviales résistantes","مكلفاً؛ فضّل المحاصيل البعلية المقاومة للجفاف"],
+a_bare:["Bare fallow leaves soil exposed {b} months a year. A cover crop or legume reduces erosion.","La jachère nue expose le sol {b} mois/an. Une couverture ou légumineuse réduit l’érosion.","البور العاري يكشف التربة {b} أشهر/سنة. غطاء نباتي أو بقولية يقلل التعرية."],
+a_out:["Results use county averages adjusted by your yields (factor {f}). Confirm locally.","Résultats : moyennes du comté ajustées à vos rendements (facteur {f}). À confirmer localement.","النتائج بمتوسطات المقاطعة معدّلة بمردودك (معامل {f}). تحقق محلياً."],
+a_unc:["High uncertainty means little data for that crop (soybeans especially).","Forte incertitude = peu de données pour cette culture (surtout le soja).","ارتفاع عدم اليقين = قلة بيانات المحصول (خصوصاً الصويا)."],a_v:["Validate with a local agronomist before changing your rotation.","Validez avec un agronome local avant de changer.","استشر مهندساً زراعياً محلياً قبل التغيير."],
+save:["Save field","Enregistrer","احفظ الحقل"],fname:["Field name","Nom de la parcelle","اسم الحقل"],fields:["My saved fields","Mes parcelles","حقولي المحفوظة"],load:["Open","Ouvrir","فتح"],del:["Delete","Supprimer","حذف"],nofl:["Nothing saved yet.","Rien d’enregistré.","لا شيء محفوظ."],
+pick:["Choose or draw a location on Home first.","Choisissez ou dessinez d’abord un lieu.","اختر أو ارسم موقعاً في الرئيسية أولاً."],load_:["Loading data…","Chargement…","جارٍ التحميل…"],notjson:["The server did not return JSON. Start python app.py from the project folder and open http://127.0.0.1:5000/shift","Le serveur n’a pas renvoyé de JSON. Lancez python app.py depuis le dossier et ouvrez http://127.0.0.1:5000/shift","السيرفر لم يرجع JSON. شغّل python app.py وافتح http://127.0.0.1:5000/shift"],nosrv:["Cannot reach the server. Run python app.py in the project folder, keep that window open, then open http://127.0.0.1:5000/shift","Serveur injoignable. Lancez python app.py, gardez la fenêtre ouverte, puis ouvrez http://127.0.0.1:5000/shift","تعذّر الوصول للسيرفر. شغّل python app.py، اترك النافذة مفتوحة، ثم افتح http://127.0.0.1:5000/shift"],err2:["Analysis failed:","L’analyse a échoué :","فشل التحليل:"],err:["Could not load data. Check your internet connection.","Chargement impossible. Vérifiez votre connexion.","تعذّر التحميل. تحقق من الإنترنت."],src:["Data: Open-Meteo / ERA5 reanalysis, 1985 to today.","Données : Open-Meteo / réanalyse ERA5, 1985 à aujourd’hui.","البيانات: Open-Meteo / إعادة تحليل ERA5 من 1985 إلى اليوم."],
+s_dash:["The state of your field now, compared with its own history.","L’état actuel de votre parcelle face à son historique.","حالة حقلك الآن مقارنةً بتاريخه."],s_soil:["Root-zone and surface moisture, last 12 months.","Humidité surface et racines, 12 derniers mois.","رطوبة السطح والجذور خلال 12 شهراً."],s_rain:["Monthly rainfall against the long-term average, plus a 7-day forecast.","Pluie mensuelle vs moyenne long terme, prévision 7 jours.","الأمطار الشهرية مقابل المتوسط طويل الأمد وتوقع 7 أيام."],s_clim:["Temperature, heat days and warming trend.","Température, jours de chaleur et tendance.","الحرارة وأيام القيظ واتجاه الاحترار."],s_veg:["Crop vigor from satellite (NDVI). Map layer is live NASA MODIS.","Vigueur par satellite (NDVI). Couche NASA MODIS en direct.","قوة النمو بالأقمار (NDVI). الطبقة من ناسا MODIS مباشرة."],
+s_nasa:["Explore NASA satellite layers for any date and place.","Explorez les couches satellites NASA pour toute date.","استكشف طبقات ناسا لأي تاريخ ومكان."],s_risk:["Drought, heat, water and soil risks for your field, with satellite context.","Risques de sécheresse, chaleur, eau et sol avec contexte satellite.","مخاطر الجفاف والحرارة والماء والتربة مع سياق الأقمار."],s_hist:["Four decades of rainfall and temperature with trends.","Quatre décennies de pluie et température avec tendances.","أربعة عقود من الأمطار والحرارة مع الاتجاهات."],s_rot:["Each rotation cycle with expected harvests. Run an analysis on Home first.","Chaque cycle avec récoltes attendues. Lancez d’abord une analyse.","كل دورة مع الحصاد المتوقع. شغّل تحليلاً أولاً في الرئيسية."],s_strat:["Compare strategies on every criterion.","Comparez les stratégies critère par critère.","قارن الاستراتيجيات في كل معيار."],
+facts:["Crop facts (indicative)","Fiches cultures (indicatif)","معلومات المحاصيل (تقريبية)"],f_w:["Typical water need (mm)","Besoin en eau (mm)","الحاجة المائية (ملم)"],f_s:["Soil benefit (0-1)","Bénéfice sol (0-1)","فائدة التربة (0-1)"],
+k_rain:["Rain, last 12 months","Pluie 12 mois","مطر 12 شهراً"],k_anom:["vs long-term average","vs moyenne","مقابل المتوسط"],k_t:["Mean temperature","Température moyenne","متوسط الحرارة"],k_hot:["Days above 35 °C","Jours > 35 °C","أيام فوق 35°م"],k_sm:["Root-zone moisture","Humidité racinaire","رطوبة الجذور"],k_tr:["Warming trend (°C/decade)","Tendance (°C/décennie)","اتجاه الاحترار (°C/عقد)"],k_30:["Rain, last 30 days","Pluie 30 jours","مطر 30 يوماً"],k_z:["Rainfall z-score","Anomalie standardisée","الانحراف المعياري للمطر"],k_def:["Water balance (ET0 − rain, mm)","Bilan (ET0 − pluie, mm)","الميزان المائي (ET0 − مطر، ملم)"],
+mm:["Rain (mm)","Pluie (mm)","مطر (ملم)"],avgl:["Long-term average","Moyenne long terme","المتوسط طويل الأمد"],tmean:["Temperature (°C)","Température (°C)","الحرارة (°C)"],sm0:["Surface 0-7 cm","Surface 0-7 cm","السطح 0-7 سم"],sm1:["Root zone 28-100 cm","Racines 28-100 cm","الجذور 28-100 سم"],fc:["Forecast, next 7 days (mm)","Prévision 7 jours (mm)","توقع 7 أيام (ملم)"],
+rk_d:["Drought","Sécheresse","الجفاف"],rk_h:["Heat stress","Stress thermique","الإجهاد الحراري"],rk_w:["Water deficit","Déficit hydrique","العجز المائي"],rk_s:["Soil dryness","Sol sec","جفاف التربة"],rk_t:["Warming","Réchauffement","الاحترار"],lv:[["Low","Faible","منخفض"],["Medium","Moyen","متوسط"],["High","Élevé","مرتفع"]],
+veg_no:["No satellite NDVI series for this location in our database. The NASA layer below still shows live vegetation.","Pas de série NDVI pour ce lieu. La couche NASA ci-dessous montre la végétation en direct.","لا سلسلة NDVI لهذا الموقع في قاعدتنا. طبقة ناسا أدناه تعرض الغطاء مباشرة."],ndvi_c:["NDVI 2024 vs 2018-2024 average","NDVI 2024 vs moyenne 2018-2024","NDVI 2024 مقابل متوسط 2018-2024"],
+date:["Date","Date","التاريخ"],layer:["Layer","Couche","الطبقة"],op:["Opacity","Opacité","الشفافية"],l_tc:["True color","Couleurs réelles","الألوان الحقيقية"],l_nd:["Vegetation (NDVI)","Végétation (NDVI)","النبات (NDVI)"],l_lst:["Land surface temperature","Température de surface","حرارة سطح الأرض"],l_pr:["Rain rate (IMERG)","Pluie (IMERG)","معدل المطر (IMERG)"],
+cat:["Data sources used or available","Sources de données","مصادر البيانات"],
+ann_r:["Annual rainfall (mm)","Pluie annuelle (mm)","المطر السنوي (ملم)"],ann_t:["Annual mean temperature (°C)","Température annuelle (°C)","متوسط الحرارة السنوي (°C)"],trend:["trend","tendance","الاتجاه"],
+m:["<p><b>AHP</b>: your 1-9 priorities become a pairwise matrix; its principal eigenvector gives the weights.</p><p><b>Random Forest</b>: learns from satellite history (NDVI, ET, soil moisture, bare-soil months) how each crop and the two previous crops behave in a cell. Validated with spatial-block cross-validation against a per-crop average.</p><p><b>Scoring</b>: each scenario is compared with the current wheat-sorghum-fallow rotation (±30% = full score).</p><p><b>Monitoring pages</b>: ERA5 / ERA5-Land reanalysis through Open-Meteo, standardized anomalies against 1985-today.</p><p><b>Limits</b>: the Random Forest is trained on Finney County, Kansas. Elsewhere, results use county averages adjusted by your own yields. Soil and economic priors need local validation.</p>","<p><b>AHP</b> : vos priorités 1-9 forment une matrice de comparaisons dont le vecteur propre donne les poids.</p><p><b>Random Forest</b> : apprend de l’historique satellite comment chaque culture et les deux précédentes se comportent. Validé par validation croisée spatiale.</p><p><b>Score</b> : comparaison à la rotation actuelle blé-sorgho-jachère (±30 % = score max).</p><p><b>Suivi</b> : réanalyses ERA5 via Open-Meteo, anomalies standardisées vs 1985-aujourd’hui.</p><p><b>Limites</b> : entraîné sur le comté de Finney (Kansas). Ailleurs : moyennes du comté ajustées à vos rendements.</p>","<p><b>AHP</b>: تتحول أولوياتك (1-9) إلى مصفوفة مقارنات ومتجهها الذاتي يعطي الأوزان.</p><p><b>Random Forest</b>: يتعلم من تاريخ الأقمار سلوك كل محصول والمحصولين السابقين. جرى التحقق بالتحقق المتقاطع المكاني.</p><p><b>التقييم</b>: مقارنة بالدورة الحالية قمح-ذرة رفيعة-بور (±30% = درجة كاملة).</p><p><b>المراقبة</b>: إعادة تحليل ERA5 عبر Open-Meteo مع انحرافات معيارية مقابل 1985-اليوم.</p><p><b>الحدود</b>: النموذج مدرَّب على مقاطعة فيني (كانساس). في غيرها تُستعمل متوسطات المقاطعة معدّلة بمردودك.</p>"],
+a:["<p>AgroShift turns satellite and climate data into rotation advice that farmers, advisers and researchers can read. It supports decisions, it never replaces them. Methods, thresholds and uncertainty are always visible, and we say where local validation is needed.</p>","<p>AgroShift transforme données satellites et climatiques en conseils de rotation lisibles par agriculteurs, conseillers et chercheurs. Un appui, jamais un remplacement. Méthodes, seuils et incertitudes restent visibles.</p>","<p>AgroShift يحوّل بيانات الأقمار والمناخ إلى نصائح دورة زراعية يفهمها الفلاح والمرشد والباحث. هو دعم للقرار لا بديل عنه. المنهجيات والعتبات وعدم اليقين ظاهرة دائماً.</p>"]};
+const SN={en:{A_current:"Current: wheat-sorghum-fallow",B_no_fallow:"Wheat-sorghum (no fallow)",C_legume:"Wheat-sorghum-soybeans",D_alfalfa:"Alfalfa 3 yr then wheat"},fr:{A_current:"Actuelle : blé-sorgho-jachère",B_no_fallow:"Blé-sorgho (sans jachère)",C_legume:"Blé-sorgho-soja",D_alfalfa:"Luzerne 3 ans puis blé"},ar:{A_current:"الحالية: قمح-ذرة رفيعة-بور",B_no_fallow:"قمح-ذرة رفيعة (بدون بور)",C_legume:"قمح-ذرة رفيعة-صويا",D_alfalfa:"فصة 3 سنوات ثم قمح"}};
+const CN={en:{24:"Winter wheat",4:"Sorghum",1:"Corn",5:"Soybeans",36:"Alfalfa",61:"Fallow"},fr:{24:"Blé d’hiver",4:"Sorgho",1:"Maïs",5:"Soja",36:"Luzerne",61:"Jachère"},ar:{24:"قمح شتوي",4:"ذرة رفيعة",1:"ذرة",5:"صويا",36:"فصة",61:"بور"}};
+const NAV=[["g_ov",[["home","🏠"]]],["g_mon",[["dash","📊"],["soil","💧"],["rain","🌧️"],["clim","🌡️"],["veg","🌿"]]],["g_an",[["nasa","🛰️"],["risk","⚠️"],["hist","🕰️"]]],["g_ds",[["rot","🔄"],["strat","⚖️"]]],["g_sc",[["meth","🧪"],["about","ℹ️"]]]];
+const API=(["","5000"].includes(location.port)&&location.protocol!="file:")?"":"http://127.0.0.1:5000";
+let lang=localStorage.lang||"en",LI={en:0,fr:1,ar:2},cur="home",poly=null,center=null,last=null,wxD=null,RISK=null,CL=null,CLk="",SM=null,SMk="",pts=[],drawing=false,pl=null,vm=[],CH={};
+const t=(k,v={})=>{const a=K[k];return(a?a[LI[lang]]:k).replace(/\{(\w+)\}/g,(_,x)=>v[x])},f1=(x,n=1)=>x==null?"–":(+x).toFixed(n);
+$("#nav").innerHTML=NAV.map(([g,it])=>`<div class="gt" data-i="${g}"></div>`+it.map(([id,ic])=>`<a data-p="${id}"><span>${ic}</span><span data-i="n_${id}"></span></a>`).join("")).join("");
+const mon=[["dash"],["soil"],["rain"],["clim"],["veg"],["nasa"],["risk"],["hist"]];
+$("#dyn").innerHTML=mon.map(([id])=>`<section class="pg" id="${id}"><h2 data-i="n_${id}"></h2><p class="sub" data-i="s_${id}"></p><div id="${id}_b"></div></section>`).join("");
+$("#sl").innerHTML=CR.map((c,i)=>`<div class="sl"><span data-i="${c}"></span><input type="range" min="1" max="9" value="${[7,6,5,4,5][i]}" id="s_${c}"><b id="v_${c}">${[7,6,5,4,5][i]}</b></div>`).join("");
+CR.forEach(c=>$("#s_"+c).oninput=e=>$("#v_"+c).textContent=e.target.value);
+const PROF={water_saver:[9,4,5,3,6],profit_first:[3,9,3,2,4],soil_builder:[5,3,9,7,5]};
+$("#presets").innerHTML=Object.keys(PROF).map(k=>`<button data-pf="${k}" data-i="p_${k}"></button>`).join("");
+document.querySelectorAll("[data-pf]").forEach(b=>b.onclick=()=>CR.forEach((c,i)=>{$("#s_"+c).value=PROF[b.dataset.pf][i];$("#v_"+c).textContent=PROF[b.dataset.pf][i]}));
+document.querySelectorAll("aside a").forEach(a=>a.onclick=()=>go(a.dataset.p));
+async function go(id){cur=id;location.hash=id;document.querySelectorAll("aside a,.pg").forEach(x=>x.classList.remove("on"));$("#"+id).classList.add("on");document.querySelector(`aside a[data-p=${id}]`).classList.add("on");$("#bc").textContent="AgroShift · "+t("n_"+id);
+ setTimeout(()=>{hm.invalidateSize();Object.values(MP).forEach(m=>m.invalidateSize())},60);await (R[id]||(()=>{}))()}
+function apply(){document.documentElement.lang=lang;document.documentElement.dir=lang=="ar"?"rtl":"ltr";$("#lg").value=lang;
+ document.querySelectorAll("[data-i]").forEach(e=>e.textContent=t(e.dataset.i));document.querySelectorAll("[data-ph]").forEach(e=>e.placeholder=t(e.dataset.ph));
+ $("#m_body").innerHTML=t("m");$("#a_body").innerHTML=t("a");$("#bc").textContent="AgroShift · "+t("n_"+cur);if(center)showCo();else $("#co").textContent=t("nopoly");if(wxD)showWx();if(last&&!last.non_farm_warning){render(last);yrows()}fields();go(cur)}
+$("#lg").onchange=e=>{lang=e.target.value;localStorage.lang=lang;apply()};
+const tiles={street:L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",{maxZoom:19,attribution:"© OpenStreetMap"}),sat:L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",{maxZoom:19,attribution:"© Esri"})};
+const hm=L.map("map",{worldCopyJump:true,layers:[tiles.sat]}).setView([37.95, -100.87], 11);L.control.layers({"🛰":tiles.sat,"🗺":tiles.street}).addTo(hm);
+function redraw(){if(pl)hm.removeLayer(pl);vm.forEach(m=>hm.removeLayer(m));vm=pts.map(p=>L.circleMarker(p,{radius:5,color:"#fff",weight:2,fillColor:"#2f8f57",fillOpacity:1}).addTo(hm));
+ pl=(pts.length>2?L.polygon(pts):L.polyline(pts)).setStyle({color:"#b9e769",weight:3,fillOpacity:.25}).addTo(hm)}
+hm.on("click",e=>{if(!drawing)return;pts.push([e.latlng.lat,e.latlng.lng]);redraw()});
+function setPoly(p){poly=p;const b=L.latLngBounds(p);center=[b.getCenter().lat,b.getCenter().lng];showCo();weather();CL=null;SM=null;RISK=null}
+$("#bd").onclick=()=>{pts=[];redraw();drawing=true;hm.doubleClickZoom.disable();hm.getContainer().style.cursor="crosshair"};
+$("#bu").onclick=()=>{pts.pop();redraw()};
+$("#bf").onclick=()=>{if(pts.length<3)return alert(t("hint"));drawing=false;hm.doubleClickZoom.enable();hm.getContainer().style.cursor="";setPoly(pts.slice());hm.fitBounds(L.latLngBounds(pts),{maxZoom:17})};
+$("#bc2").onclick=()=>{pts=[];redraw();poly=center=null;drawing=false;hm.getContainer().style.cursor="";$("#co").textContent=t("nopoly")};
+$("#bl").onclick=()=>navigator.geolocation?.getCurrentPosition(p=>{hm.setView([p.coords.latitude,p.coords.longitude],15)},()=>alert("GPS?"));
+$("#qb").onclick=async()=>{const q=$("#q").value.trim();if(!q)return;try{const r=await(await fetch("https://nominatim.openstreetmap.org/search?format=json&limit=1&q="+encodeURIComponent(q))).json();if(r[0])hm.setView([+r[0].lat,+r[0].lon],13)}catch(e){}};
+$("#q").onkeydown=e=>{if(e.key=="Enter")$("#qb").click()};
+function site(la,lo,z=11){const d=.004;pts=[[la-d,lo-d],[la-d,lo+d],[la+d,lo+d],[la+d,lo-d]];redraw();setPoly(pts.slice());hm.setView([la,lo],z)}
+function showCo(){$("#co").innerHTML=`<div class="kv"><b>GPS</b><span>${center[0].toFixed(5)}, ${center[1].toFixed(5)}</span></div>`+poly.map((p,i)=>`<div style="font-size:13px">P${i+1}: ${p[0].toFixed(5)}, ${p[1].toFixed(5)}</div>`).join("")}
+async function weather(){try{wxD=await jget(`https://api.open-meteo.com/v1/forecast?latitude=${center[0]}&longitude=${center[1]}&timezone=auto&current=temperature_2m,wind_speed_10m,relative_humidity_2m&daily=precipitation_sum,precipitation_probability_max,et0_fao_evapotranspiration,temperature_2m_max&forecast_days=7`);showWx()}catch(e){$("#wx").textContent="–"}}
+function showWx(){const c=wxD.current,d=wxD.daily,l=[["Temp","Wind","Humidity","Rain today","Rain chance","ET0"],["Temp.","Vent","Humidité","Pluie auj.","Prob. pluie","ET0"],["الحرارة","الرياح","الرطوبة","مطر اليوم","احتمال المطر","ET0"]][LI[lang]];
+ $("#wx").innerHTML=`<div class="kv"><b>${l[0]}</b><span>${c.temperature_2m}°C (max ${d.temperature_2m_max[0]}°C)</span><b>${l[1]}</b><span>${c.wind_speed_10m} km/h</span><b>${l[2]}</b><span>${c.relative_humidity_2m}%</span><b>${l[3]}</b><span>${d.precipitation_sum[0]} mm</span><b>${l[4]}</b><span>${d.precipitation_probability_max[0]}%</span><b>${l[5]}</b><span>${d.et0_fao_evapotranspiration[0]} mm</span></div>`}
+function yrows(){const box=$("#yr"),old=[...box.querySelectorAll(".yrow")].map(r=>[r.children[0].value,r.children[1].value]);box.innerHTML="";(old.length?old:[[24,""]]).forEach(addRow)}
+function addRow(v=[24,""]){const d=document.createElement("div");d.className="yrow";d.style.margin="6px 0";d.innerHTML=`<select>${Object.entries(CN[lang]).filter(([k])=>k!=61).map(([k,n])=>`<option value="${k}" ${k==v[0]?"selected":""}>${n}</option>`).join("")}</select> <input type="number" min="0" step="0.1" placeholder="${t("yld")}" value="${v[1]}">`;$("#yr").appendChild(d)}
+$("#ya").onclick=()=>addRow();$("#yg").onclick=run;$("#go").onclick=run;
+async function run(){if(!poly)return alert(t("hint"));const w={},btn=$("#go");CR.forEach(c=>w[c]=$("#s_"+c).value);btn.disabled=true;btn.textContent="…";
+ const pc=[...document.querySelectorAll(".yrow")].map(r=>({crop:r.children[0].value,yield:r.children[1].value})).filter(x=>x.yield);
+ try{const resp=await fetch(API+"/api/analyze",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({polygon:poly,weights:w,has_well:$("#well").checked,prev_crops:pc})});
+  const raw=await resp.text();let j;try{j=JSON.parse(raw)}catch(_){throw new Error("HTTP "+resp.status+" "+resp.url+"\n"+t("notjson"))}if(!resp.ok)throw new Error(j.error||resp.status);
+  if(j.non_farm_warning){
+    alert(j.non_farm_warning);
+    $("#res").classList.remove("hide");
+    $("#res").innerHTML=`<div class="card" style="border:2px solid #d0472f;background:#fbe9e4;color:#991b1b"><h3>${j.non_farm_warning}</h3><p>Please clear the drawing and select a valid agricultural field on the map. / يرجى مسح الرسم وتحديد قطعة أرض فلاحية صالحة.</p></div>`;
+    $("#res").scrollIntoView({behavior:"smooth"});
+    return;
+  }
+  last=j;
+  $("#res").classList.remove("hide");render(last);$("#yf").classList.toggle("hide",last.covered);if(!last.covered&&!document.querySelector(".yrow"))yrows();$("#res").scrollIntoView({behavior:"smooth"})}
+ catch(e){console.error(e);alert(t("err2")+"\n"+(e instanceof TypeError?t("nosrv"):e.message))}finally{btn.disabled=false;btn.textContent=t("run")}}
+function render(r){const g=r.groundwater_and_well,Rp=r.report;
+ $("#o_ahp").innerHTML=CR.map(c=>`<div class="row"><span>${t(c)}</span><div class="bar"><i style="width:${r.weights[c]*100}%"></i></div><b>${Math.round(r.weights[c]*100)}%</b></div>`).join("");
+ $("#o_land").innerHTML=`<div class="kv"><b>${t("area")}</b><span>${r.area_ha} ${t("ha")}</span>`+(r.covered?`<b>${t("cell")}</b><span>${r.cell_id} (${t("dist")} ${r.distance_km} km)</span><b>${t("rot_now")}</b><span>${Rp.seq_2018_2024} · ${Rp.rotation_class}</span><b>${t("ndvi")}</b><span>${Rp.ndvi}</span><b>${t("bare")}</b><span>${Rp.bare}</span><b>${t("def")}</b><span>${Rp.deficit}</span><b>${t("rain")}</b><span>${Rp.precip}</span><b>${t("gwd")}</b><span>${f1(g.estimated_water_depth_m)}</span><b>${t("gwt")}</b><span>${g.water_level_trend_ft_yr}</span><b>${t("slope")}</b><span>${f1(Rp.slope_deg,2)}</span><b>${t("clay")}</b><span>${Rp.clay_surf}</span>`:"")+`</div>`;
+ const cvr=Object.entries(r.cv).map(([k,v])=>`<div class="row"><span>${k}</span><div><div class="bar"><i style="width:${v.RF_r2*100}%"></i></div><div class="bar" style="margin-top:3px"><i style="width:${v.baseline_r2*100}%;background:#9ab0a2"></i></div></div><small>${f1(v.RF_r2,2)} / ${f1(v.baseline_r2,2)}</small></div>`).join("");
+ const ok=r.ranking.find(id=>!r.scenarios[id].warning);
+ const rows=r.ranking.map(id=>{
+  const s=r.scenarios[id],c=s.criteria;
+  const harvestText = (s.expected_harvest||[]).map(h=>`${h.crop}: ${h.expected_yield_metric||""}`).join(" | ");
+  return `<tr>
+    <td>${id==ok?`<span class="pill">${t("best")}</span> `:""}<b>${SN[lang][id]}</b>${s.warning?`<br><span class="pill w">${t("warnw")}</span>`:""}<br><small style="color:var(--g2)">🌾 ${harvestText}</small></td>
+    <td>${s.score}</td>
+    <td>${f1(c.water_use_mm,0)}</td>
+    <td>${f1(c.income_usd_ac,0)}</td>
+    <td>${f1(c.vigor_ndvi,2)}</td>
+    <td>${f1(c.uncertainty,2)}</td>
+  </tr>`;
+}).join("");
+ $("#o_rf").innerHTML=`<p class="sub">${t("cv")}</p>${cvr}<div style="overflow-x:auto;margin-top:12px"><table><tr><th></th><th>${t("sc")}</th><th>${t("wu")}</th><th>${t("inc")}</th><th>${t("vig")}</th><th>${t("unc")}</th></tr>${rows}</table></div>`;
+ const adv=[`<div class="note ok"><b>${t("a_best")}</b> ${SN[lang][ok]}</div>`];
+ if(r.covered){const tr=g.water_level_trend_ft_yr,d=f1(g.estimated_water_depth_m);
+  adv.push($("#well").checked?`<div class="note">${t(tr>2?"a_w1":"a_w2",{t:tr,d})}</div>`:`<div class="note">${t("a_nw",{k:g.nearest_well_distance_km,f:t(g.estimated_water_depth_m&&g.estimated_water_depth_m<60&&tr<2.5?"feas":"nof")})}</div>`);
+  if(Rp.bare>=5)adv.push(`<div class="note">${t("a_bare",{b:Rp.bare})}</div>`)}else adv.push(`<div class="note">${t("a_out",{f:r.yield_factor})}</div>`);
+ adv.push(`<div class="note">${t("a_unc")}</div><div class="note">${t("a_v")}</div>`);$("#o_adv").innerHTML=adv.join("")}
+const FL=()=>JSON.parse(localStorage.fields||"[]");
+function fields(){const a=FL();$("#fl").innerHTML=a.length?a.map((f,i)=>`<div style="margin:6px 0"><b>${f.name}</b> <button data-o="${i}">${t("load")}</button> <button data-d="${i}">${t("del")}</button></div>`).join(""):t("nofl");
+ document.querySelectorAll("[data-o]").forEach(b=>b.onclick=()=>{const f=FL()[b.dataset.o];pts=f.poly;redraw();setPoly(f.poly);hm.fitBounds(L.latLngBounds(f.poly));CR.forEach((c,i)=>{$("#s_"+c).value=f.w[i];$("#v_"+c).textContent=f.w[i]})});
+ document.querySelectorAll("[data-d]").forEach(b=>b.onclick=()=>{const a=FL();a.splice(b.dataset.d,1);localStorage.fields=JSON.stringify(a);fields()})}
+$("#fsave").onclick=()=>{if(!poly)return;const a=FL();a.push({name:$("#fname").value||"Field "+(a.length+1),poly,w:CR.map(c=>$("#s_"+c).value)});localStorage.fields=JSON.stringify(a);fields()};
+$("#ex").onclick=()=>{if(!last)return alert(t("s_rot"));const rows=[["scenario","score","water_mm","income_usd_ac","soil","erosion","vigor","uncertainty"]].concat(last.ranking.map(id=>{const s=last.scenarios[id],c=s.criteria;return[id,s.score,c.water_use_mm,c.income_usd_ac,c.soil_score,c.erosion_index,c.vigor_ndvi,c.uncertainty]}));
+ const a=document.createElement("a");a.href=URL.createObjectURL(new Blob(["\ufeff"+rows.map(r=>r.join(",")).join("\n")],{type:"text/csv"}));a.download="agroshift.csv";a.click()};
+$("#pr").onclick=()=>window.print();
+$("#alb").onclick=async()=>{const p=$("#al");if(p.style.display=="block"){p.style.display="none";return}if(center&&!RISK)try{await risks()}catch(e){}
+ p.innerHTML=RISK?RISK.filter(r=>r.l>0).map(r=>`<div class="note ${r.l>1?"":"ok"}"><b>${t(r.k)}</b>: ${K.lv[r.l][LI[lang]]}</div>`).join("")||`<div class="note ok">✔</div>`:t("noal");p.style.display="block"};
+async function jget(u){const r=await fetch(u);if(!r.ok)throw 0;return r.json()}
+const iso=d=>d.toISOString().slice(0,10),DAY=864e5,sum=a=>a.reduce((x,y)=>x+y,0),avg=a=>sum(a)/a.length,sd=a=>{const m=avg(a);return Math.sqrt(avg(a.map(x=>(x-m)**2)))};
+const lastDay=iso(new Date(Date.now()-6*DAY));
+async function loadCL(){const k=center.join();if(CL&&CLk==k)return CL;CL=(await jget(`https://archive-api.open-meteo.com/v1/archive?latitude=${center[0]}&longitude=${center[1]}&start_date=1985-01-01&end_date=${lastDay}&daily=precipitation_sum,temperature_2m_max,temperature_2m_min,et0_fao_evapotranspiration&timezone=auto`)).daily;CLk=k;return CL}
+async function loadSM(){const k=center.join();if(SM&&SMk==k)return SM;SM=(await jget(`https://archive-api.open-meteo.com/v1/archive?latitude=${center[0]}&longitude=${center[1]}&start_date=${iso(new Date(Date.now()-371*DAY))}&end_date=${lastDay}&hourly=soil_moisture_0_to_7cm,soil_moisture_28_to_100cm&timezone=auto`)).hourly;SMk=k;return SM}
+function by(D,key,fn,len=7){const m={};D.time.forEach((d,i)=>{const v=D[key]?.[i];if(v!=null)(m[d.slice(0,len)]??=[]).push(v)});return Object.fromEntries(Object.entries(m).map(([k,a])=>[k,fn(a)]))}
+function slope(x,y){const mx=avg(x),my=avg(y);return sum(x.map((v,i)=>(v-mx)*(y[i]-my)))/sum(x.map(v=>(v-mx)**2))}
+function chart(id,cfg){CH[id]?.destroy();cfg.options={responsive:true,maintainAspectRatio:true,aspectRatio:2.4,...cfg.options};CH[id]=new Chart($("#"+id),cfg)}
+const col={g:"#2f8f57",b:"#2a74b8",y:"#d99a1c",r:"#d0472f",gr:"#9ab0a2"},kp=(l,v,s="",c=0)=>`<div class="k l${c}"><small>${l}</small><b>${v}</b><br><em>${s}</em></div>`;
+function stats(D){const rs=by(D,"precipitation_sum",sum),ts=by(D,"temperature_2m_max",avg),tn=by(D,"temperature_2m_min",avg),ks=Object.keys(rs),endY=+ks.at(-1).slice(0,4),endM=+ks.at(-1).slice(5);
+ const win=(y)=>{let s=0;for(let i=0;i<12;i++){let m=endM-i,yy=y;if(m<=0){m+=12;yy--}s+=rs[`${yy}-${String(m).padStart(2,"0")}`]??0}return s};
+ const ys=[];for(let y=1986;y<=endY;y++)ys.push(win(y));const cur=ys.at(-1),prev=ys.slice(0,-1),z=(cur-avg(prev))/sd(prev);
+ const clim={};for(let m=1;m<=12;m++){const a=ks.filter(k=>+k.slice(5)==m&&k.slice(0,4)<endY).map(k=>rs[k]);clim[m]=avg(a)}
+ const n=D.time.length,l365=Array.from({length:365},(_,i)=>n-365+i),hot=l365.filter(i=>D.temperature_2m_max[i]>35).length,rain12=sum(l365.map(i=>D.precipitation_sum[i]||0)),et12=sum(l365.map(i=>D.et0_fao_evapotranspiration[i]||0)),r30=sum(D.precipitation_sum.slice(-30).map(v=>v||0)),tm=avg(l365.map(i=>(D.temperature_2m_max[i]+D.temperature_2m_min[i])/2));
+ const yr={};D.time.forEach((d,i)=>{const y=d.slice(0,4);if(+y<endY&&D.temperature_2m_max[i]!=null)(yr[y]??={p:0,t:[]}).p+=D.precipitation_sum[i]||0,yr[y].t.push((D.temperature_2m_max[i]+D.temperature_2m_min[i])/2)});
+ const Y=Object.keys(yr),tr=slope(Y.map(Number),Y.map(y=>avg(yr[y].t)))*10;
+ return{rs,ts,tn,ks,z,cur,clim,hot,rain12,et12,r30,tm,Y,yr,tr,mean:avg(prev)}}
+async function risks(){const D=await loadCL(),S=stats(D);let sm=null;try{const h=await loadSM(),m=by(h,"soil_moisture_28_to_100cm",avg,10),v=Object.values(m),c=v.at(-1);sm={c,pct:v.filter(x=>x<c).length/v.length}}catch(e){}
+ const lv=(v,a,b)=>v>=b?2:v>=a?1:0;
+ RISK=[{k:"rk_d",l:S.z<-1.5?2:S.z<-.5?1:0,v:`z = ${f1(S.z,2)}`},{k:"rk_h",l:lv(S.hot,15,40),v:`${S.hot} d >35 °C`},{k:"rk_w",l:lv(S.et12-S.rain12,300,700),v:`${f1(S.et12-S.rain12,0)} mm`},{k:"rk_s",l:sm?(sm.pct<.15?2:sm.pct<.35?1:0):0,v:sm?`${f1(sm.c,2)} m³/m³`:"–"},{k:"rk_t",l:lv(S.tr,.3,.6),v:`${f1(S.tr,2)} °C/dec`}];return{S,sm}}
+const need=async id=>{const b=$("#"+id+"_b");if(!center){b.innerHTML=`<div class="note">${t("pick")}</div>`;return null}b.innerHTML=`<p class="sub">${t("load_")}</p>`;return b};
+const shell=(id,k,cv)=>$("#"+id+"_b").innerHTML=`<div class="kp">${k}</div>`+cv.map(c=>`<div class="card"><h3>${c[1]}</h3><canvas id="${c[0]}"></canvas></div>`).join("")+`<p class="leg">${t("src")}</p>`;
+const lbl=(S,n)=>S.ks.slice(-n);
+const R={rot(){if(!last)return;$("#o_rot").innerHTML=last.ranking.map(id=>{const s=last.scenarios[id];return`<div class="card"><h3>${SN[lang][id]} <span class="pill">${t("sc")} ${s.score}</span>${s.warning?`<span class="pill w">${t("warnw")}</span>`:""}</h3><div>${last.seq[id].map(c=>`<span class="pill">${CN[lang][c]}</span>`).join(" → ")}</div><p class="sub" style="margin:10px 0 0">${t("harv")}: ${(s.expected_harvest||[]).map(h=>`${h.crop}: ${h.expected_yield_metric||h.expected_yield||""}`).join(" · ")}</p></div>`}).join("");
+ $("#facts").innerHTML=`<table><tr><th></th><th>${t("f_w")}</th><th>${t("f_s")}</th></tr>${[[24,450,.5],[4,400,.6],[1,650,.6],[5,450,.6],[36,800,1],[61,0,0]].map(r=>`<tr><td>${CN[lang][r[0]]}</td><td>${r[1]}</td><td>${r[2]}</td></tr>`).join("")}</table>`},
+strat(){const b=$("#o_strat");if(!last){b.innerHTML=`<div class="note">${t("s_rot")}</div>`;return}b.innerHTML=`<div class="card"><canvas id="st1"></canvas></div><div class="card"><canvas id="st2"></canvas></div>`;
+ const ids=last.ranking,C=["water_use_mm","income_usd_ac","soil_score","erosion_index","vigor_ndvi"],inv=[1,0,0,1,0],lab=["water","income","soil","erosion","resilience"].map(t);
+ const mm=C.map(c=>{const v=ids.map(i=>last.scenarios[i].criteria[c]);return[Math.min(...v),Math.max(...v)]}),cs=[col.g,col.b,col.y,col.r];
+ chart("st1",{type:"radar",data:{labels:lab,datasets:ids.map((id,j)=>({label:SN[lang][id],data:C.map((c,i)=>{const[a,b]=mm[i],x=(last.scenarios[id].criteria[c]-a)/((b-a)||1);return inv[i]?1-x:x}),borderColor:cs[j],backgroundColor:cs[j]+"22"}))},options:{aspectRatio:1.6}});
+ chart("st2",{type:"bar",data:{labels:ids.map(i=>SN[lang][i]),datasets:[{label:t("sc"),data:ids.map(i=>last.scenarios[i].score),backgroundColor:ids.map((_,j)=>cs[j])}]}})},
+async dash(){if(!await need("dash"))return;try{const{S,sm}=await risks();shell("dash",kp(t("k_rain"),f1(S.rain12,0)+" mm",f1((S.rain12/S.mean-1)*100,0)+"% "+t("k_anom"),S.z<-.5?1:0)+kp(t("k_z"),f1(S.z,2),"ERA5")+kp(t("k_t"),f1(S.tm,1)+" °C","")+kp(t("k_sm"),sm?f1(sm.c,2):"–","m³/m³")+RISK.map(r=>kp(t(r.k),K.lv[r.l][LI[lang]],r.v,r.l)).join(""),[["d1",t("n_rain")]]);
+ chart("d1",{type:"bar",data:{labels:lbl(S,12),datasets:[{label:t("mm"),data:lbl(S,12).map(k=>S.rs[k]),backgroundColor:col.b},{type:"line",label:t("avgl"),data:lbl(S,12).map(k=>S.clim[+k.slice(5)]),borderColor:col.y}]}})}catch(e){$("#dash_b").innerHTML=`<div class="note">${t("err")}</div>`}},
+async rain(){if(!await need("rain"))return;try{const S=stats(await loadCL());shell("rain",kp(t("k_rain"),f1(S.rain12,0)+" mm",f1((S.rain12/S.mean-1)*100,0)+"% "+t("k_anom"))+kp(t("k_30"),f1(S.r30,0)+" mm")+kp(t("k_z"),f1(S.z,2),"",S.z<-.5?1:0),[["r1",t("n_rain")],["r2",t("fc")]]);
+ const n=24;chart("r1",{type:"bar",data:{labels:lbl(S,n),datasets:[{label:t("mm"),data:lbl(S,n).map(k=>S.rs[k]),backgroundColor:col.b},{type:"line",label:t("avgl"),data:lbl(S,n).map(k=>S.clim[+k.slice(5)]),borderColor:col.y,pointRadius:0}]}});
+ if(!wxD)await weather();const d=wxD.daily;chart("r2",{type:"bar",data:{labels:d.time,datasets:[{label:t("mm"),data:d.precipitation_sum,backgroundColor:col.g}]}})}catch(e){$("#rain_b").innerHTML=`<div class="note">${t("err")}</div>`}},
+async clim(){if(!await need("clim"))return;try{const D=await loadCL(),S=stats(D);shell("clim",kp(t("k_t"),f1(S.tm,1)+" °C")+kp(t("k_hot"),S.hot,"",S.hot>40?2:S.hot>15?1:0)+kp(t("k_tr"),f1(S.tr,2),"1985-",S.tr>.6?2:S.tr>.3?1:0),[["c1",t("tmean")]]);
+ const n=24,L=lbl(S,n),tm=k=>(S.ts[k]+S.tn[k])/2,cl={};for(let m=1;m<=12;m++){const a=S.ks.filter(k=>+k.slice(5)==m&&k.slice(0,4)<S.ks.at(-1).slice(0,4)).map(tm);cl[m]=avg(a)}
+ chart("c1",{type:"line",data:{labels:L,datasets:[{label:"Tmax",data:L.map(k=>S.ts[k]),borderColor:col.r},{label:"Tmin",data:L.map(k=>S.tn[k]),borderColor:col.b},{label:t("avgl"),data:L.map(k=>cl[+k.slice(5)]),borderColor:col.gr,borderDash:[5,4],pointRadius:0}]}})}catch(e){$("#clim_b").innerHTML=`<div class="note">${t("err")}</div>`}},
+async soil(){if(!await need("soil"))return;try{const h=await loadSM(),a=by(h,"soil_moisture_0_to_7cm",avg),b=by(h,"soil_moisture_28_to_100cm",avg),L=Object.keys(b),v=Object.values(b),c=v.at(-1);
+ shell("soil",kp(t("k_sm"),f1(c,2),"m³/m³",c<Math.min(...v)*1.15?2:0)+kp("min / max",f1(Math.min(...v),2)+" / "+f1(Math.max(...v),2),"m³/m³"),[["s1",t("n_soil")]]);
+ chart("s1",{type:"line",data:{labels:L,datasets:[{label:t("sm0"),data:L.map(k=>a[k]),borderColor:col.y,tension:.3},{label:t("sm1"),data:L.map(k=>b[k]),borderColor:col.b,tension:.3}]}})}catch(e){$("#soil_b").innerHTML=`<div class="note">${t("err")}</div>`}},
+async hist(){if(!await need("hist"))return;try{const S=stats(await loadCL()),Y=S.Y,P=Y.map(y=>S.yr[y].p),T=Y.map(y=>avg(S.yr[y].t));
+ shell("hist",kp(t("k_rain"),f1(avg(P),0)+" mm",Y[0]+"-"+Y.at(-1))+kp(t("k_tr"),f1(S.tr,2),"")+kp(t("trend")+" mm/dec",f1(slope(Y.map(Number),P)*10,0)),[["h1",t("ann_r")],["h2",t("ann_t")]]);
+ const ln=(x,y)=>{const m=slope(x,y),c=avg(y)-m*avg(x);return x.map(v=>c+m*v)},X=Y.map(Number);
+ chart("h1",{type:"bar",data:{labels:Y,datasets:[{label:t("mm"),data:P,backgroundColor:col.b},{type:"line",label:t("trend"),data:ln(X,P),borderColor:col.y,pointRadius:0}]}});
+ chart("h2",{type:"line",data:{labels:Y,datasets:[{label:"°C",data:T,borderColor:col.r},{type:"line",label:t("trend"),data:ln(X,T),borderColor:col.gr,borderDash:[5,4],pointRadius:0}]}})}catch(e){$("#hist_b").innerHTML=`<div class="note">${t("err")}</div>`}},
+async veg(){if(!await need("veg"))return;let h="";try{const s=await jget(`${API}/api/series?lat=${center[0]}&lon=${center[1]}`);h=s.covered?`<div class="card"><h3>${t("ndvi_c")}</h3><canvas id="v1"></canvas></div>`:`<div class="note">${t("veg_no")}</div>`;$("#veg_b").innerHTML=h+`<div class="card"><div id="vmap" class="map"></div></div>`;
+ if(s.covered)chart("v1",{type:"line",data:{labels:s.ndvi.map((_,i)=>i+1),datasets:[{label:"NDVI 2024",data:s.ndvi,borderColor:col.g},{label:t("avgl"),data:s.ndvi_mean,borderColor:col.gr,borderDash:[5,4]}]}})}catch(e){$("#veg_b").innerHTML=`<div class="note">${t("veg_no")}</div><div class="card"><div id="vmap" class="map"></div></div>`}mkmap("vmap","ndvi",false)},
+nasa(){if(!center){$("#nasa_b").innerHTML=`<div class="note">${t("pick")}</div>`;return}$("#nasa_b").innerHTML=gibsUI("nasa")+`<div class="card"><div id="nmap" class="map" style="height:520px"></div></div><div class="card"><h3>${t("cat")}</h3><table>${[["NASA GIBS (WMTS)","MODIS NDVI, LST, true color, IMERG rain"],["Open-Meteo / ERA5","Rain, temperature, ET0, soil moisture"],["NASA POWER","Meteorology (planned)"],["OpenET / ECOSTRESS","Evapotranspiration, land temperature (model area)"],["CDL, LANDFIRE, KGS/USGS","Crops, land cover, wells (model area)"],["USDA QuickStats","Yields and prices"]].map(r=>`<tr><td><b>${r[0]}</b></td><td>${r[1]}</td></tr>`).join("")}</table></div>`;mkmap("nmap","ndvi",true)},
+async risk(){if(!await need("risk"))return;try{await risks();$("#risk_b").innerHTML=`<div class="kp">${RISK.map(r=>kp(t(r.k),K.lv[r.l][LI[lang]],r.v,r.l)).join("")}</div>`+gibsUI("risk")+`<div class="card"><div id="rmap" class="map" style="height:500px"></div></div>`;mkmap("rmap","lst",true)}catch(e){$("#risk_b").innerHTML=`<div class="note">${t("err")}</div>`}}};
+const GL={tc:["MODIS_Terra_CorrectedReflectance_TrueColor",9,"jpg"],ndvi:["MODIS_Terra_NDVI_8Day",9,"png"],lst:["MODIS_Terra_Land_Surface_Temp_Day",7,"png"],pr:["IMERG_Precipitation_Rate",6,"png"]},MP={};
+const gibsUI=p=>`<div class="card tb"><label>${t("layer")} <select id="${p}_l"><option value="ndvi">${t("l_nd")}</option><option value="lst">${t("l_lst")}</option><option value="pr">${t("l_pr")}</option><option value="tc">${t("l_tc")}</option></select></label><label>${t("date")} <input type="date" id="${p}_d" value="${iso(new Date(Date.now()-5*DAY))}" max="${iso(new Date())}"></label><label>${t("op")} <input type="range" id="${p}_o" min="2" max="10" value="8" style="width:100px;padding:0"></label></div>`;
+function mkmap(id,layer,ui){MP[id]?.remove();const m=MP[id]=L.map(id).setView(center,10);tiles2().addTo(m);if(poly)L.polygon(poly,{color:"#b9e769",weight:3,fillOpacity:.1}).addTo(m);let ov=null;
+ const set=()=>{const p=id=="vmap"?null:id=="nmap"?"nasa":"risk",l=ui?$("#"+p+"_l").value:layer;let d=ui?$("#"+p+"_d").value:iso(new Date(Date.now()-5*DAY)),o=ui?$("#"+p+"_o").value/10:.8;const[n,z,e]=GL[l];
+  if(l=="ndvi"){const dt=new Date(d),y=dt.getUTCFullYear(),j=Math.floor((dt-Date.UTC(y,0,1))/DAY),s=Math.max(0,Math.floor(j/8)*8-8);d=iso(new Date(Date.UTC(y,0,1+s)))}
+  if(ov)m.removeLayer(ov);ov=L.tileLayer(`https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/${n}/default/${d}/GoogleMapsCompatible_Level${z}/{z}/{y}/{x}.${e}`,{maxNativeZoom:z,maxZoom:12,opacity:o,attribution:"NASA GIBS"}).addTo(m)};
+ set();if(ui){const p=id=="nmap"?"nasa":"risk";$("#"+p+"_l").value=layer;["l","d","o"].forEach(x=>$("#"+p+"_"+x).onchange=set);$("#"+p+"_o").oninput=set;$("#"+p+"_l").value=layer;set()}}
+const tiles2=()=>L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",{maxZoom:16,attribution:"© Esri"});
+apply();site(37.95,-100.87,11);
+</script></body></html>
