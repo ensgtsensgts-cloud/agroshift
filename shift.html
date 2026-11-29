@@ -248,5 +248,5 @@ function mkmap(id,layer,ui){MP[id]?.remove();const m=MP[id]=L.map(id).setView(ce
  set();if(ui){const p=id=="nmap"?"nasa":"risk";$("#"+p+"_l").value=layer;["l","d","o"].forEach(x=>$("#"+p+"_"+x).onchange=set);$("#"+p+"_o").oninput=set;$("#"+p+"_l").value=layer;set()}}
 const tiles2=()=>L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",{maxZoom:16,attribution:"© Esri"});
 // ---- start
-apply();site(31.95,5.32,13);
+apply();site(37.95,-100.87,11);
 </script></body></html>
