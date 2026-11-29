@@ -126,7 +126,7 @@ function apply(){document.documentElement.lang=lang;document.documentElement.dir
 $("#lg").onchange=e=>{lang=e.target.value;localStorage.lang=lang;apply()};
 // ---- home map: own drawing tool
 const tiles={street:L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",{maxZoom:19,attribution:"© OpenStreetMap"}),sat:L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",{maxZoom:19,attribution:"© Esri"})};
-const hm=L.map("map",{worldCopyJump:true,layers:[tiles.sat]}).setView([25,10],2);L.control.layers({"🛰":tiles.sat,"🗺":tiles.street}).addTo(hm);
+const hm=L.map("map",{worldCopyJump:true,layers:[tiles.sat]})..setView([37.95, -100.87], 12);L.control.layers({"🛰":tiles.sat,"🗺":tiles.street}).addTo(hm);
 function redraw(){if(pl)hm.removeLayer(pl);vm.forEach(m=>hm.removeLayer(m));vm=pts.map(p=>L.circleMarker(p,{radius:5,color:"#fff",weight:2,fillColor:"#2f8f57",fillOpacity:1}).addTo(hm));
  pl=(pts.length>2?L.polygon(pts):L.polyline(pts)).setStyle({color:"#b9e769",weight:3,fillOpacity:.25}).addTo(hm)}
 hm.on("click",e=>{if(!drawing)return;pts.push([e.latlng.lat,e.latlng.lng]);redraw()});
@@ -248,5 +248,5 @@ function mkmap(id,layer,ui){MP[id]?.remove();const m=MP[id]=L.map(id).setView(ce
  set();if(ui){const p=id=="nmap"?"nasa":"risk";$("#"+p+"_l").value=layer;["l","d","o"].forEach(x=>$("#"+p+"_"+x).onchange=set);$("#"+p+"_o").oninput=set;$("#"+p+"_l").value=layer;set()}}
 const tiles2=()=>L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",{maxZoom:16,attribution:"© Esri"});
 // ---- start
-apply();site(37.95,-100.87,11);
+apply();site(37.95, -100.87, 12);
 </script></body></html>
