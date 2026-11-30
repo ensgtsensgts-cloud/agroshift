@@ -1,5 +1,6 @@
 <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>AgroShift</title>
+ <link rel="icon" type="image/png" href="/logo.png">
 <link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;600;800&family=Cairo:wght@400;600;800&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
 <style>
@@ -10,7 +11,7 @@ aside{width:262px;background:linear-gradient(180deg,#0f3d28,#1a5c3a);color:#cfe6
 .logo{display:flex;gap:10px;align-items:center;margin:0 6px 14px}.logo i{font-style:normal;background:var(--g2);width:42px;height:42px;border-radius:12px;display:grid;place-items:center;font-size:22px}
 .logo b{font-size:19px;color:#fff;display:block;line-height:1.1}.logo small{color:#9cc5aa;font-size:12px}
 .gt{font-size:11px;letter-spacing:.08em;color:#7fae90;margin:16px 10px 4px;font-weight:600}
-aside a{display:flex;gap:10px;padding:8px 12px;border-radius:10px;color:inherit;cursor:pointer;font-size:14px;transition:.15s}
+ a{display:flex;gap:10px;padding:8px 12px;border-radius:10px;color:inherit;cursor:pointer;font-size:14px;transition:.15s}
 aside a:hover{background:rgba(255,255,255,.08)}aside a.on{background:var(--lime);color:#0f3d28;font-weight:600}
 main{flex:1;min-width:0}header{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:12px 28px;background:rgba(255,255,255,.9);backdrop-filter:blur(8px);border-bottom:1px solid var(--b);position:sticky;top:0;z-index:900}
 header .sp{flex:1}.bc{color:var(--m);font-size:13px}
@@ -35,7 +36,7 @@ table{width:100%;border-collapse:collapse;font-size:14px}th,td{padding:8px;borde
 @media(max-width:860px){body{display:block}aside{width:auto;height:auto;position:static}.grid{grid-template-columns:1fr}.pg{padding:18px}}
 @media print{aside,header,.tb,button,.map{display:none!important}.pg{display:none}.pg.on{display:block}}
 </style></head><body>
-<aside><div class="logo"><i>🌱</i><div><b>AgroShift</b><small data-i="tag"></small></div></div><nav id="nav"></nav></aside>
+<div class="logo"><img src="/logo.png" alt="AgroShift" style="width:46px;height:46px;border-radius:12px;object-fit:contain;background:#fff;padding:3px;"><div><b>AgroShift</b><small data-i="tag"></small></div></div><nav id="nav"></nav></aside>
 <main><header><span class="bc" id="bc"></span><span class="sp"></span>
 <select id="lg"><option value="en">English</option><option value="fr">Français</option><option value="ar">العربية</option></select>
 <button id="ex" data-i="export"></button><button id="pr" data-i="print"></button><button id="alb">🔔 <span data-i="alerts"></span></button></header><div id="al"></div>
