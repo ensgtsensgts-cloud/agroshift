@@ -34,6 +34,9 @@ def polygon_area_ha(poly):
 
 
 @app.route("/")
+@app.route("/logo.png")
+def serve_logo():
+    return send_file("logo.png")
 @app.route("/shift")
 def index():
     return send_file("shift.html")
