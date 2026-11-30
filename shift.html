@@ -191,7 +191,7 @@ $("#alb").onclick=async()=>{const p=$("#al");if(p.style.display=="block"){p.styl
 async function jget(u){const r=await fetch(u);if(!r.ok)throw 0;return r.json()}
 const iso=d=>d.toISOString().slice(0,10),DAY=864e5,sum=a=>a.reduce((x,y)=>x+y,0),avg=a=>sum(a)/a.length,sd=a=>{const m=avg(a);return Math.sqrt(avg(a.map(x=>(x-m)**2)))};
 const lastDay=iso(new Date(Date.now()-6*DAY));
-async function loadCL(){const k=center.join();if(CL&&CLk==k)return CL;CL=(await jget(`https://archive-api.open-meteo.com/v1/archive?latitude=${center[0]}&longitude=${center[1]}&start_date=2000-01-01&end_date=${lastDay}&daily=precipitation_sum,temperature_2m_max,temperature_2m_min,et0_fao_evapotranspiration&timezone=auto`)).daily;CLk=k;return CL}
+async function loadCL(){const k=center.join();if(CL&&CLk==k)return CL;CL=(await jget(`https://archive-api.open-meteo.com/v1/archive?latitude=${center[0]}&longitude=${center[1]}&start_date=1985-01-01&end_date=${lastDay}&daily=precipitation_sum,temperature_2m_max,temperature_2m_min,et0_fao_evapotranspiration&timezone=auto`)).daily;CLk=k;return CL}
 async function loadSM(){const k=center.join();if(SM&&SMk==k)return SM;SM=(await jget(`https://archive-api.open-meteo.com/v1/archive?latitude=${center[0]}&longitude=${center[1]}&start_date=${iso(new Date(Date.now()-371*DAY))}&end_date=${lastDay}&hourly=soil_moisture_0_to_7cm,soil_moisture_28_to_100cm&timezone=auto`)).hourly;SMk=k;return SM}
 function by(D,key,fn,len=7){const m={};D.time.forEach((d,i)=>{const v=D[key]?.[i];if(v!=null)(m[d.slice(0,len)]??=[]).push(v)});return Object.fromEntries(Object.entries(m).map(([k,a])=>[k,fn(a)]))}
 function slope(x,y){const mx=avg(x),my=avg(y);return sum(x.map((v,i)=>(v-mx)*(y[i]-my)))/sum(x.map(v=>(v-mx)**2))}
